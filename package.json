@@ -78,6 +78,8 @@
     "test:f2": "tsx scripts/f2-starter-integration.mjs",
     "pretest:tai08-p1": "node scripts/assert-isolated-db.mjs integration tests",
     "test:tai08-p1": "tsx scripts/tai08-p1-integration.mjs",
+    "pretest:tai08-p2": "node scripts/assert-isolated-db.mjs integration tests",
+    "test:tai08-p2": "tsx scripts/tai08-p2-integration.mjs",
     "pretest:tai06": "node scripts/assert-isolated-db.mjs integration tests",
     "test:tai06": "tsx scripts/tai06-integration.mjs",
     "eval:tai06-golden": "tsx scripts/tai06-golden-eval.ts",

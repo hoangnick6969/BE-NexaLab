@@ -8,6 +8,7 @@ describe("parseAiConfig", () => {
     expect(parseAiConfig(env({}))).toEqual({
       provider: null, geminiApiKey: null, model: null, runnerEnabled: true,
       dailyJobLimit: 20, concurrentJobLimit: 2, providerMinIntervalMs: 6000,
+      promptAssistDailyLimit: 50, promptAssistMaxPendingMs: 300_000, promptThreadRetentionDays: 90,
     });
   });
 

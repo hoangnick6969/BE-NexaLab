@@ -33,6 +33,9 @@ const DEFAULTS: Record<string, () => Row> = {
   classResource: () => ({ status: "DRAFT", version: 1, publishedAt: null, archivedAt: null }),
   creditAccount: () => ({ balance: 0, ownerId: null }),
   pricingVersion: () => ({ status: "draft", activatedAt: null, retiredAt: null }),
+  // TAI-08 P2 (prompt-threads.runtime.test.ts): Prisma fills updatedAt and the nullable columns.
+  promptThread: () => ({ promptId: null, updatedAt: new Date() }),
+  promptMessage: () => ({ suggestedPrompt: null, aiJobId: null, status: null }),
 };
 
 const UNIQUE: Record<string, Array<(r: Row) => unknown[] | null>> = {
@@ -49,6 +52,7 @@ const UNIQUE: Record<string, Array<(r: Row) => unknown[] | null>> = {
 const TABLES = [
   "aiJob", "aiJobItem", "aiItemDecision", "auditLog", "idempotencyRecord", "classroom", "classResource", "questionFingerprint",
   "curriculumOutcome", "user", "creditAccount", "creditTransaction", "creditEntry", "pricingVersion",
+  "promptThread", "promptMessage", "teacherPrompt", "enrollment",
 ];
 
 export function makeCreditsStore(options: { serialize?: boolean } = {}) {

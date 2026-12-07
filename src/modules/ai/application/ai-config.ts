@@ -9,6 +9,12 @@ export type AiConfig = {
   dailyJobLimit: number;
   concurrentJobLimit: number;
   providerMinIntervalMs: number;
+  /** TAI-08 P2: TEACHER_PROMPT_ASSIST daily limit per teacher (AI_DAILY_PROMPT_ASSIST_LIMIT, default 50; concurrency is always 1). */
+  promptAssistDailyLimit: number;
+  /** TAI-08 P2: a Q&A job still PENDING after this long is failed RUNNER_UNAVAILABLE by the watchdog (PROMPT_ASSIST_MAX_PENDING_MS, default 5 min). */
+  promptAssistMaxPendingMs: number;
+  /** TAI-08 P2: Q&A messages older than this are purged by the daily sweep (PROMPT_THREAD_RETENTION_DAYS, default 90). */
+  promptThreadRetentionDays: number;
 };
 
 const isProduction = (env: NodeJS.ProcessEnv) => env.APP_ENV === "production" || env.NODE_ENV === "production";
@@ -45,5 +51,8 @@ export function parseAiConfig(env: NodeJS.ProcessEnv): AiConfig {
     dailyJobLimit: integer(env, "AI_DAILY_JOB_LIMIT", 20, 1),
     concurrentJobLimit: integer(env, "AI_CONCURRENT_JOB_LIMIT", 2, 1),
     providerMinIntervalMs: integer(env, "AI_PROVIDER_MIN_INTERVAL_MS", 6000, 0),
+    promptAssistDailyLimit: integer(env, "AI_DAILY_PROMPT_ASSIST_LIMIT", 50, 1),
+    promptAssistMaxPendingMs: integer(env, "PROMPT_ASSIST_MAX_PENDING_MS", 300_000, 1_000),
+    promptThreadRetentionDays: integer(env, "PROMPT_THREAD_RETENTION_DAYS", 90, 1),
   };
 }

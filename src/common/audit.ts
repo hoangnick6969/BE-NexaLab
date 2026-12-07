@@ -148,6 +148,8 @@ export const AUDIT_FIELDS = new Set([
   "studentId",
   // TAI7-T3 gradebook lock. The unlock reason travels in AuditLog.reason.
   "lockVersion",
+  // TAI-08 P2 delete-all Q&A threads: how many threads, never their content.
+  "count",
 ]);
 
 const credentialLike = [

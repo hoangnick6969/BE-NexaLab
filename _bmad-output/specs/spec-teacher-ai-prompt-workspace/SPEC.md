@@ -1,6 +1,6 @@
 ---
 id: SPEC-teacher-ai-prompt-workspace
-status: draft (2026-11-25, Antigravity review applied) — P1/P2 ready to build on the fake provider; P3 blocked on G-6; P4 blocked on range approval
+status: P1 + P2 implemented and verified (2026-12-07, isolated DB, fake provider); P3 waits for G-6; P4 out of scope
 companions:
   - implementation-contract.md
   - tickets.md
@@ -91,3 +91,11 @@ TAI-01..07 give teachers one free-text `instruction` (≤ 1000 chars) per reques
 - **Q-P3:** Q&A daily limit per teacher (proposal 50) and whether Q&A costs credits when `AI_CREDITS_ENABLED=true` (proposal: flat 1 credit per answer).
 - **Q-P4:** Is the variable list in the contract enough, or are more context variables needed (for example learning outcomes)?
 - **Q-P5 (from round-2 Q-1/Q-2):** P4 lab setup needs range approval; confirm it stays out of this spec.
+
+## Verification (2026-12-07, isolated loopback Postgres, fake provider, credits on)
+
+- Owner defaults applied for open questions: prompts private (Q-P1), 90-day thread retention (Q-P2), 50 Q&A per day and 1 credit per answer (Q-P3), variable list as specified (Q-P4), P4 lab setup out (Q-P5).
+- Who did what: Antigravity — UI skeleton (library, editor, chat, result panel, palette, responsive). Codex was unavailable (ChatGPT account rejected every model), so Claude subagents implemented P1 backend, P2 backend, and the FE wiring; Claude reviewed, fixed and tested.
+- Fixes during review: Escape closes the version history sheet; stale save notice cleared on edit; run scrolls to the result region; breadcrumb label; P2 suite compared JSONB replays order-sensitively and expected a `purpose` field the global error filter never returns (both test fixes).
+- Checks: BE lint, Vitest 1811 passed (37 skipped), layer check (4 pre-existing violations only), `test:tai08-p1` 75/75, `test:tai08-p2` 83/83 (twice), `credits:reconcile` OK. FE lint, build, `test:regression` 162/162. Browser E2E on the real backend: `teacher-ai-screenshots/prompt-workspace/` (1-skeleton, 2-library-real, 3-e2e).
+- Known limits: assessment and lab-challenge runs show a read-only summary in "Kết quả" (apply flows live in the exam/lesson editors; the exam panel has no recent-jobs list); title uniqueness uses `lower()`, which folds only ASCII on a `C`-locale database; the quota 429 body carries no reset time (global error filter drops it).

@@ -5,9 +5,11 @@ import { ASSESSMENT_PURPOSE, assessmentDraftObject, refineAssessmentDraft } from
 
 /**
  * Purposes known to the runtime. ASSESS_SUBMISSION (TAI-02) is created through its own route, not the create body below.
- * DRAFT_LAB_CHALLENGE (TAI-06) is the second branch of the create body.
+ * DRAFT_LAB_CHALLENGE (TAI-06) is the second branch of the create body. TEACHER_PROMPT_ASSIST (TAI-08 P2) is created only
+ * through POST me/prompt-threads/:id/messages, never through createAiJobBody, and the class job routes answer 404 for it.
  */
-export const AI_PURPOSES = ["GENERATE_RESOURCE", "ASSESS_SUBMISSION", "DRAFT_LAB_CHALLENGE", "GENERATE_ASSESSMENT"] as const;
+export const AI_PURPOSES = ["GENERATE_RESOURCE", "ASSESS_SUBMISSION", "DRAFT_LAB_CHALLENGE", "GENERATE_ASSESSMENT", "TEACHER_PROMPT_ASSIST"] as const;
+export const PROMPT_ASSIST_PURPOSE = "TEACHER_PROMPT_ASSIST" as const;
 
 /** duplicateOf entry on the job detail view (computed on read from qdup@1; never stored). */
 export type DuplicateMatch = {
@@ -124,8 +126,9 @@ export const aiProviderNotConfigured = () =>
 export const aiQuotaExceeded = (purpose: string, resetsAt: Date | null) =>
   new HttpException({ code: "AI_QUOTA_EXCEEDED", message: "Đã đạt giới hạn sử dụng AI, thử lại sau", purpose, resetsAt: resetsAt?.toISOString() ?? null }, 429);
 
-/** Failure codes raised by the provider side; jobs that fail with them do not consume the daily quota. */
-export const PROVIDER_SIDE_FAILURES = ["PROVIDER_UNAVAILABLE", "PROVIDER_TIMEOUT"] as const;
+/** Failure codes raised by the provider side; jobs that fail with them do not consume the daily quota. RUNNER_UNAVAILABLE
+ * (TAI-08 P2 watchdog: no runner ever picked the Q&A job up) is a system-side failure too; no other purpose produces it. */
+export const PROVIDER_SIDE_FAILURES = ["PROVIDER_UNAVAILABLE", "PROVIDER_TIMEOUT", "RUNNER_UNAVAILABLE"] as const;
 
 type JobRow = {
   id: string; classId: string; lessonId: string; targetKind: string | null; status: string; failureCode: string | null;

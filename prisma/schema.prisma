@@ -132,6 +132,8 @@ model User {
   gradebookEntries            GradebookEntry[]
   /// TAI-08 (TAI8-T1): private prompt library of a teacher (cascade on user deletion).
   teacherPrompts              TeacherPrompt[]
+  /// TAI-08 (TAI8-T5): private Q&A threads of a teacher (cascade on user deletion).
+  promptThreads               PromptThread[]
 }
 
 model Session {
@@ -215,6 +217,8 @@ model Classroom {
   resources               ClassResource[]
   /// TAI-04 (TAI4-T3): teacher responses to insights of this class (cascade on class deletion).
   insightAcknowledgements InsightAcknowledgement[]
+  /// TAI-08 (TAI8-T5): teacher Q&A threads bound to this class (cascade on class deletion).
+  promptThreads           PromptThread[]
 
   @@index([teacherId, status])
 }
@@ -1955,6 +1959,8 @@ model TeacherPrompt {
   createdAt  DateTime               @default(now())
   updatedAt  DateTime               @updatedAt
   versions   TeacherPromptVersion[]
+  /// TAI-08 (TAI8-T5): threads attached to this prompt keep living with promptId = null when it is deleted.
+  threads    PromptThread[]
 
   @@index([ownerId, archivedAt, pinned, updatedAt])
 }
@@ -1971,4 +1977,51 @@ model TeacherPromptVersion {
   createdAt DateTime      @default(now())
 
   @@unique([promptId, version])
+}
+
+/// TAI-08 (TAI8-T5): a teacher's private Q&A thread about prompt writing, bound to an owned class and an available lesson
+/// so every answer is an ordinary TEACHER_PROMPT_ASSIST AiJob. 100 threads per teacher.
+model PromptThread {
+  id        String          @id @default(cuid())
+  ownerId   String
+  owner     User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  /// Null when the thread is not attached to a saved prompt (or the prompt was deleted).
+  promptId  String?
+  prompt    TeacherPrompt?  @relation(fields: [promptId], references: [id], onDelete: SetNull)
+  classId   String
+  class     Classroom       @relation(fields: [classId], references: [id], onDelete: Cascade)
+  lessonId  String
+  /// 1..120; default = first question truncated to 60 chars.
+  title     String
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+  messages  PromptMessage[]
+
+  @@index([ownerId, updatedAt])
+}
+
+/// TAI-08 (TAI8-T5): author of a PromptMessage.
+enum PromptMessageRole {
+  TEACHER
+  AI
+}
+
+/// TAI-08 (TAI8-T5): one turn of a PromptThread. 200 per thread; each question adds a TEACHER and an AI row.
+model PromptMessage {
+  id              String            @id @default(cuid())
+  threadId        String
+  thread          PromptThread      @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  role            PromptMessageRole
+  /// TEACHER: question 1..2000. AI: answer 1..4000 (empty until the job succeeds).
+  body            String
+  /// AI only: suggested prompt text, 1..1000, or null.
+  suggestedPrompt String?
+  /// AI only: the TEACHER_PROMPT_ASSIST job that produced (or is producing) this answer. No foreign key: the runner
+  /// writes the message with updateMany by aiJobId, so a write for a deleted message is a no-op.
+  aiJobId         String?           @unique
+  /// AI only: mirrors the job state on every transition: PENDING | RUNNING | SUCCEEDED | FAILED | CANCELLED.
+  status          String?
+  createdAt       DateTime          @default(now())
+
+  @@index([threadId, createdAt])
 }
