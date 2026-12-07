@@ -130,6 +130,8 @@ model User {
   assessmentSessions          AssessmentSession[]
   assessmentRetakeGrants      AssessmentRetakeGrant[]
   gradebookEntries            GradebookEntry[]
+  /// TAI-08 (TAI8-T1): private prompt library of a teacher (cascade on user deletion).
+  teacherPrompts              TeacherPrompt[]
 }
 
 model Session {
@@ -1923,4 +1925,50 @@ model PricingVersion {
   retiredAt                DateTime?
 
   @@unique([purpose, version])
+}
+
+/// TAI-08 (TAI8-T1): purpose of a saved teacher prompt (the matching AiJob create branch).
+enum TeacherPromptPurpose {
+  GENERATE_RESOURCE
+  GENERATE_ASSESSMENT
+  DRAFT_LAB_CHALLENGE
+}
+
+/// TAI-08 (TAI8-T1): a teacher's private prompt. Title is unique per owner among non-archived prompts, case-insensitive,
+/// through the raw-SQL partial index "TeacherPrompt_owner_title_active" (migration 20261207120000_tai08_teacher_prompts).
+model TeacherPrompt {
+  id         String                 @id @default(cuid())
+  ownerId    String
+  owner      User                   @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  purpose    TeacherPromptPurpose
+  /// 1..120, trimmed.
+  title      String
+  /// Template, 1..1000 chars before resolution.
+  body       String
+  /// Request-form defaults for the purpose, validated by the purpose's defaults schema. {} when none.
+  defaults   Json                   @default("{}")
+  pinned     Boolean                @default(false)
+  archivedAt DateTime?
+  /// Current version number; equals the highest TeacherPromptVersion.version.
+  version    Int                    @default(1)
+  lastRunAt  DateTime?
+  createdAt  DateTime               @default(now())
+  updatedAt  DateTime               @updatedAt
+  versions   TeacherPromptVersion[]
+
+  @@index([ownerId, archivedAt, pinned, updatedAt])
+}
+
+/// TAI-08 (TAI8-T1): immutable snapshot written by every content save and every version restore.
+model TeacherPromptVersion {
+  id        String        @id @default(cuid())
+  promptId  String
+  prompt    TeacherPrompt @relation(fields: [promptId], references: [id], onDelete: Cascade)
+  version   Int
+  title     String
+  body      String
+  defaults  Json
+  createdAt DateTime      @default(now())
+
+  @@unique([promptId, version])
 }
