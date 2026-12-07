@@ -1,10 +1,12 @@
 // TAI-08 P1 real-dependency proof (TAI8-T1 + TAI8-T2): the prompt library routes against the running API and its database.
 // Covers versions 1..n, version restore, unarchive without a version, stale expectedVersion, pruned versions, title
-// uniqueness (case-insensitive, archived titles do not count, concurrent creates), the 200-prompt limit, personal data in
+// uniqueness (titleKey: Vietnamese-aware case, whitespace and NFC folding with diacritics kept; archived titles do not count;
+// concurrent creates), the 200-prompt limit, personal data in
 // the body (never echoed), defaults per purpose, resolve (class ownership, assertClassLesson, {mon} from Lesson.subject),
 // runs, templates, other-teacher 404 on every :id route and student/parent 403.
 //
-// Run it only against an isolated local PostgreSQL with migration 20261207120000_tai08_teacher_prompts applied and the seed
+// Run it only against an isolated local PostgreSQL with the TAI-08 migrations (20261207120000_tai08_teacher_prompts through
+// 20261207140000_tai08_prompt_title_key) applied and the seed
 // loaded (it needs one Subject). The npm script is guarded by assert-isolated-db and this file refuses a non-loopback
 // database. Start the API separately on the same database, then:
 //   NEXALAB_ISOLATED_DATABASE_URL=... DATABASE_URL=... DIRECT_URL=...  (same loopback database)
@@ -139,7 +141,7 @@ try {
   check("v1 stays restorable after pruning", is(v1Restore, 200) && v1Restore.data.version === 53, v1Restore.data);
 
   // ---------- titles ----------
-  // Case changes are ASCII only: lower() folds non-ASCII letters only when the database ctype is not "C".
+  // Titles compare by titleKey (promptTitleKey: trim, collapsed whitespace, NFC, toLocaleLowerCase("vi")), not SQL lower().
   const dupTitle = await create(owner.token, gr("quiz OHM cơ bản"));
   check("same title in another case is 409 PROMPT_TITLE_TAKEN", is(dupTitle, 409, "PROMPT_TITLE_TAKEN"), dupTitle.data);
   const other = await create(owner.token, gr("Ôn tập chương điện"));
@@ -157,6 +159,21 @@ try {
   check("unarchive writes no version", is(unarchived, 200) && unarchived.data.archivedAt === null && unarchived.data.version === 4 && afterUnarchive === 4, unarchived.data);
   const race = await Promise.all([create(owner.token, gr("Đề song song")), create(owner.token, gr("Đề SONG SONG"))]);
   check("two concurrent creates with the same title: one 201 and one 409", race.map((r) => r.status).sort().join() === "201,409" && race.some((r) => is(r, 409, "PROMPT_TITLE_TAKEN")), race.map((r) => r.data));
+  const viUpper = await create(owner.token, gr("BẢN mẫu"));
+  const viLower = await create(owner.token, gr("bản  mẫu"));
+  check("\"BẢN mẫu\" then \"bản  mẫu\" is 409 PROMPT_TITLE_TAKEN (Vietnamese capitals fold, whitespace collapses)", is(viUpper, 201) && is(viLower, 409, "PROMPT_TITLE_TAKEN"), [viUpper.data, viLower.data]);
+  const viNfd = await create(owner.token, gr("bản mẫu".normalize("NFD")));
+  check("the NFD spelling of the same title is 409 PROMPT_TITLE_TAKEN too", is(viNfd, 409, "PROMPT_TITLE_TAKEN"), viNfd.data);
+  const ban = await create(owner.token, gr("Bàn"));
+  const banHoi = await create(owner.token, gr("Bản"));
+  check("\"Bàn\" and \"Bản\" are both allowed (diacritics are kept)", is(ban, 201) && is(banHoi, 201), [ban.data, banHoi.data]);
+  const storedKey = await db.teacherPrompt.findUnique({ where: { id: banHoi.data?.id ?? "" }, select: { titleKey: true } });
+  check("titleKey is stored folded with the Vietnamese locale", storedKey?.titleKey === "bản", storedKey);
+  await api(`/me/prompts/${viUpper.data?.id}/archive`, "POST", owner.token);
+  const viReplacement = await create(owner.token, gr("bản mẫu"));
+  const viUnarchive = await api(`/me/prompts/${viUpper.data?.id}/unarchive`, "POST", owner.token);
+  check("unarchiving \"BẢN mẫu\" while \"bản mẫu\" is active is 409 PROMPT_TITLE_TAKEN", is(viReplacement, 201) && is(viUnarchive, 409, "PROMPT_TITLE_TAKEN"), [viReplacement.data, viUnarchive.data]);
+  for (const made of [viUpper, ban, banHoi, viReplacement]) if (made.data?.id) await api(`/me/prompts/${made.data.id}`, "DELETE", owner.token);
 
   // ---------- duplicate ----------
   const copy1 = await api(`/me/prompts/${id}/duplicate`, "POST", owner.token);
@@ -267,7 +284,7 @@ try {
     }
 
   // ---------- 200-prompt limit ----------
-  await db.teacherPrompt.createMany({ data: Array.from({ length: 199 }, (_, i) => ({ ownerId: limited.id, purpose: "GENERATE_RESOURCE", title: `Có sẵn ${i}`, body: "x", defaults: {} })) });
+  await db.teacherPrompt.createMany({ data: Array.from({ length: 199 }, (_, i) => ({ ownerId: limited.id, purpose: "GENERATE_RESOURCE", title: `Có sẵn ${i}`, titleKey: `có sẵn ${i}`, body: "x", defaults: {} })) });
   const p200 = await create(limited.token, gr("Thứ 200"));
   check("the 200th non-archived prompt is created", is(p200, 201), p200.data);
   const p201 = await create(limited.token, gr("Thứ 201"));

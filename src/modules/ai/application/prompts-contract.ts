@@ -15,6 +15,16 @@ export const PROMPT_BODY_MAX = 1000;
 export const BODY_PREVIEW_LENGTH = 160;
 export const DUPLICATE_SUFFIX = "bản sao";
 
+/**
+ * Uniqueness key of a prompt title (TeacherPrompt.titleKey, unique per owner among non-archived prompts): trimmed, every
+ * whitespace run collapsed to one space, Unicode NFC, then lower-cased with the Vietnamese locale. Diacritics are kept, so
+ * "BẢN" and "bản" are the same title while "bàn" and "bản" are not. Computed here rather than with SQL lower(), which folds
+ * only ASCII on a C-locale database.
+ */
+export function promptTitleKey(title: string): string {
+  return title.normalize("NFC").trim().replace(/\s+/g, " ").toLocaleLowerCase("vi");
+}
+
 const purpose = z.enum(TEACHER_PROMPT_PURPOSES);
 const title = z.string().trim().min(1).max(PROMPT_TITLE_MAX);
 /** Not trimmed: lint offsets are reported against the exact text the teacher typed. */

@@ -24,6 +24,7 @@ import {
   promptNotFound,
   promptRunBody,
   promptRunPurposeMismatch,
+  promptTitleKey,
   promptTitleTaken,
   promptTooLongResolved,
   promptUnknownVariable,
@@ -64,8 +65,9 @@ function uniqueTarget(error: unknown) {
 /**
  * TAI-08 P1 prompt library (TAI8-T2). Prompts are private: every :id route looks the row up by id AND owner, so another
  * teacher's prompt answers the same 404 PROMPT_NOT_FOUND as a missing one. Title-changing writes run under the advisory
- * lock `prompt-owner:<ownerId>` (which also serializes the 200-prompt limit); the partial unique index
- * "TeacherPrompt_owner_title_active" is the database backstop and maps to 409 PROMPT_TITLE_TAKEN.
+ * lock `prompt-owner:<ownerId>` (which also serializes the 200-prompt limit). Titles compare by `titleKey`
+ * (promptTitleKey: trim, collapsed whitespace, NFC, Vietnamese lower case), written on every title write; the partial unique
+ * index "TeacherPrompt_owner_titleKey_active" is the database backstop and maps to 409 PROMPT_TITLE_TAKEN.
  * Prompt CRUD is private authoring and is not audited (implementation-contract.md "Audit").
  */
 @Injectable()
@@ -117,7 +119,7 @@ export class PromptsService {
       if (input.title !== undefined && !row.archivedAt && (await this.titleInUse(tx, ownerId, next.title, id))) throw promptTitleTaken();
       const data: Record<string, unknown> = {};
       if (input.pinned !== undefined && input.pinned !== row.pinned) data.pinned = input.pinned;
-      if (changed) Object.assign(data, next, { version: row.version + 1 });
+      if (changed) Object.assign(data, next, { titleKey: promptTitleKey(next.title), version: row.version + 1 });
       if (Object.keys(data).length === 0) return toPromptView(row);
       const updated = await tx.teacherPrompt.updateMany({ where: { id, ownerId, version: input.expectedVersion }, data });
       if (updated.count !== 1) throw promptVersionConflict(row.version);
@@ -133,13 +135,13 @@ export class PromptsService {
     return this.transaction(async (tx) => {
       await lock(tx, `prompt-owner:${ownerId}`);
       await this.assertCapacity(tx, ownerId);
-      const rows: Array<{ title: string }> = await tx.$queryRaw`SELECT lower("title") AS "title" FROM "TeacherPrompt" WHERE "ownerId" = ${ownerId} AND "archivedAt" IS NULL`;
-      const taken = new Set(rows.map((row) => row.title));
+      const rows: Array<{ titleKey: string }> = await tx.teacherPrompt.findMany({ where: { ownerId, archivedAt: null }, select: { titleKey: true } });
+      const taken = new Set(rows.map((row) => row.titleKey));
       let title = "";
       for (let n = 1; n <= MAX_ACTIVE_PROMPTS + 1; n++) {
         const suffix = ` (${DUPLICATE_SUFFIX}${n > 1 ? ` ${n}` : ""})`;
         title = `${source.title.slice(0, PROMPT_TITLE_MAX - suffix.length).trimEnd()}${suffix}`;
-        if (!taken.has(title.toLowerCase())) break;
+        if (!taken.has(promptTitleKey(title))) break;
       }
       return toPromptView(await this.insert(tx, ownerId, source.purpose, title, source.body, source.defaults as Record<string, unknown>));
     });
@@ -164,7 +166,8 @@ export class PromptsService {
       if (!row.archivedAt) return toPromptView(row);
       await this.assertCapacity(tx, ownerId);
       if (await this.titleInUse(tx, ownerId, row.title, id)) throw promptTitleTaken();
-      await tx.teacherPrompt.update({ where: { id }, data: { archivedAt: null } });
+      // titleKey is rewritten from the title so a row backfilled by the migration (SQL lower()) carries the service's key.
+      await tx.teacherPrompt.update({ where: { id }, data: { archivedAt: null, titleKey: promptTitleKey(row.title) } });
       return toPromptView(await this.own(tx, id, ownerId));
     });
   }
@@ -197,7 +200,10 @@ export class PromptsService {
       if (!source) throw promptVersionNotFound();
       if (!row.archivedAt && (await this.titleInUse(tx, ownerId, source.title, id))) throw promptTitleTaken();
       const next = { title: source.title, body: source.body, defaults: source.defaults as Record<string, unknown> };
-      const updated = await tx.teacherPrompt.updateMany({ where: { id, ownerId, version: input.expectedVersion }, data: { ...next, version: row.version + 1 } });
+      const updated = await tx.teacherPrompt.updateMany({
+        where: { id, ownerId, version: input.expectedVersion },
+        data: { ...next, titleKey: promptTitleKey(next.title), version: row.version + 1 },
+      });
       if (updated.count !== 1) throw promptVersionConflict(row.version);
       await this.writeVersion(tx, id, row.version + 1, next);
       return toPromptView(await this.own(tx, id, ownerId));
@@ -269,17 +275,15 @@ export class PromptsService {
     if ((await tx.teacherPrompt.count({ where: { ownerId, archivedAt: null } })) >= MAX_ACTIVE_PROMPTS) throw promptLimitReached();
   }
 
-  /** Same predicate as the partial unique index: owner, not archived, lower(title). */
+  /** Same predicate as the partial unique index "TeacherPrompt_owner_titleKey_active": owner, not archived, titleKey. */
   private async titleInUse(tx: any, ownerId: string, title: string, exceptId: string | null = null) {
-    const rows: unknown[] = await tx.$queryRaw`
-      SELECT 1 FROM "TeacherPrompt"
-      WHERE "ownerId" = ${ownerId} AND "archivedAt" IS NULL AND lower("title") = lower(${title}) AND "id" <> ${exceptId ?? ""}
-      LIMIT 1`;
-    return rows.length > 0;
+    const where: Record<string, unknown> = { ownerId, archivedAt: null, titleKey: promptTitleKey(title) };
+    if (exceptId) where.id = { not: exceptId };
+    return (await tx.teacherPrompt.findFirst({ where, select: { id: true } })) !== null;
   }
 
   private async insert(tx: any, ownerId: string, purpose: string, title: string, body: string, defaults: Record<string, unknown>) {
-    const prompt = await tx.teacherPrompt.create({ data: { ownerId, purpose, title, body, defaults, version: 1 } });
+    const prompt = await tx.teacherPrompt.create({ data: { ownerId, purpose, title, titleKey: promptTitleKey(title), body, defaults, version: 1 } });
     await tx.teacherPromptVersion.create({ data: { promptId: prompt.id, version: 1, title, body, defaults } });
     return prompt;
   }
@@ -290,7 +294,11 @@ export class PromptsService {
     await tx.teacherPromptVersion.deleteMany({ where: { promptId, version: { gt: 1, lte: version - KEPT_PROMPT_VERSIONS } } });
   }
 
-  /** One transaction; a unique violation (raced title or version) becomes the matching 409. */
+  /**
+   * One transaction; a unique violation (raced title or version) becomes the matching 409. TeacherPrompt has no other unique
+   * index besides its primary key, so a P2002 that does not name TeacherPromptVersion is the title index
+   * "TeacherPrompt_owner_titleKey_active" (its target reads as the index name or as ownerId/titleKey depending on the adapter).
+   */
   private async transaction<T>(work: (tx: any) => Promise<T>): Promise<T> {
     try {
       return await this.db.$transaction(work, TX_LIMITS);

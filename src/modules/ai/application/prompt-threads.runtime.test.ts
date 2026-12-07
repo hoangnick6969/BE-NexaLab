@@ -206,7 +206,8 @@ describe("message transaction", () => {
     expect(message(fiftieth.aiMessage.id).status).toBe("SUCCEEDED");
     const error = await ask(thread.id, { question: "câu 51" }).then(() => null, (e: any) => e);
     expect(error.status).toBe(429);
-    expect(error.response).toMatchObject({ code: "AI_QUOTA_EXCEEDED", purpose: "TEACHER_PROMPT_ASSIST" });
+    expect(error.response).toMatchObject({ code: "AI_QUOTA_EXCEEDED", purpose: "TEACHER_PROMPT_ASSIST", details: { purpose: "TEACHER_PROMPT_ASSIST" } });
+    expect(error.response.details.resetsAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     expect(await jobs.quota({ user: TEACHER }, { purpose: "TEACHER_PROMPT_ASSIST" })).toMatchObject({ dailyLimit: 50, usedLast24h: 50, concurrencyLimit: 1, activeJobs: 0 });
     expect(await jobs.quota({ user: TEACHER }, { purpose: "GENERATE_RESOURCE" })).toMatchObject({ dailyLimit: 20, usedLast24h: 0, concurrencyLimit: 2 });
   });

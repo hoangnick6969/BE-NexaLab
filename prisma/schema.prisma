@@ -1938,8 +1938,9 @@ enum TeacherPromptPurpose {
   DRAFT_LAB_CHALLENGE
 }
 
-/// TAI-08 (TAI8-T1): a teacher's private prompt. Title is unique per owner among non-archived prompts, case-insensitive,
-/// through the raw-SQL partial index "TeacherPrompt_owner_title_active" (migration 20261207120000_tai08_teacher_prompts).
+/// TAI-08 (TAI8-T1): a teacher's private prompt. Title is unique per owner among non-archived prompts by `titleKey`
+/// (Vietnamese-aware case folding), through the raw-SQL partial index "TeacherPrompt_owner_titleKey_active"
+/// (migration 20261207140000_tai08_prompt_title_key; it replaced the lower("title") index of 20261207120000).
 model TeacherPrompt {
   id         String                 @id @default(cuid())
   ownerId    String
@@ -1947,6 +1948,11 @@ model TeacherPrompt {
   purpose    TeacherPromptPurpose
   /// 1..120, trimmed.
   title      String
+  /// TAI-08: uniqueness key of `title`, written by the service on every title write (promptTitleKey: trim, collapse
+  /// whitespace, NFC, toLocaleLowerCase("vi"); diacritics kept). Hand-written partial unique index in migration
+  /// 20261207140000_tai08_prompt_title_key (Prisma cannot express it; a later `migrate diff` lists it as drift, keep it):
+  /// "TeacherPrompt_owner_titleKey_active" UNIQUE ("ownerId", "titleKey") WHERE "archivedAt" IS NULL -> 409 PROMPT_TITLE_TAKEN.
+  titleKey   String
   /// Template, 1..1000 chars before resolution.
   body       String
   /// Request-form defaults for the purpose, validated by the purpose's defaults schema. {} when none.

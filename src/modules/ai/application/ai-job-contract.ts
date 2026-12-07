@@ -123,8 +123,18 @@ export const aiJobNotCancellable = () =>
   new ConflictException({ code: "AI_JOB_NOT_CANCELLABLE", message: "Yêu cầu AI đã kết thúc, không thể hủy" });
 export const aiProviderNotConfigured = () =>
   new ServiceUnavailableException({ code: "AI_PROVIDER_NOT_CONFIGURED", message: "Dịch vụ AI chưa được cấu hình" });
-export const aiQuotaExceeded = (purpose: string, resetsAt: Date | null) =>
-  new HttpException({ code: "AI_QUOTA_EXCEEDED", message: "Đã đạt giới hạn sử dụng AI, thử lại sau", purpose, resetsAt: resetsAt?.toISOString() ?? null }, 429);
+/**
+ * 429 body after the global filter: { statusCode: 429, code: "AI_QUOTA_EXCEEDED", message, details: { purpose, resetsAt } }
+ * (resetsAt: ISO string or null). toErrorBody keeps only `details`, so the top-level purpose/resetsAt are for in-process
+ * callers and older tests only.
+ */
+export const aiQuotaExceeded = (purpose: string, resetsAt: Date | null) => {
+  const iso = resetsAt?.toISOString() ?? null;
+  return new HttpException(
+    { code: "AI_QUOTA_EXCEEDED", message: "Đã đạt giới hạn sử dụng AI, thử lại sau", purpose, resetsAt: iso, details: { purpose, resetsAt: iso } },
+    429,
+  );
+};
 
 /** Failure codes raised by the provider side; jobs that fail with them do not consume the daily quota. RUNNER_UNAVAILABLE
  * (TAI-08 P2 watchdog: no runner ever picked the Q&A job up) is a system-side failure too; no other purpose produces it. */

@@ -329,6 +329,12 @@ try {
   const parallel = await ask(quotaTeacher.token, qThread.id, { question: "song song" });
   const quotaBusy = await api("/me/ai-quota?purpose=TEACHER_PROMPT_ASSIST", "GET", quotaTeacher.token);
   check("concurrency 1: a second question while one runs is 429 AI_QUOTA_EXCEEDED", is(parallel, 429, "AI_QUOTA_EXCEEDED"), parallel.data);
+  const quotaDetails = parallel.data?.details;
+  check(
+    "the 429 body carries details.purpose and details.resetsAt (null or ISO) through the error filter",
+    quotaDetails?.purpose === "TEACHER_PROMPT_ASSIST" && (quotaDetails.resetsAt === null || (typeof quotaDetails.resetsAt === "string" && new Date(quotaDetails.resetsAt).toISOString() === quotaDetails.resetsAt)),
+    parallel.data,
+  );
   check("GET /me/ai-quota?purpose=TEACHER_PROMPT_ASSIST reports 50/day and concurrency 1", is(quotaBusy, 200) && quotaBusy.data.dailyLimit === 50 && quotaBusy.data.concurrencyLimit === 1 && quotaBusy.data.activeJobs === 1, quotaBusy.data);
   await api(`/me/prompt-threads/${qThread.id}/messages/${held.aiMessage.id}/cancel`, "POST", quotaTeacher.token);
   const used = (await api("/me/ai-quota?purpose=TEACHER_PROMPT_ASSIST", "GET", quotaTeacher.token)).data.usedLast24h;

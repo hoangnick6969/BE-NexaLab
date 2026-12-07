@@ -5,6 +5,7 @@ import {
   createPromptBody,
   listPromptsQuery,
   parsePromptDefaults,
+  promptTitleKey,
   RESOLVE_BODY,
   toPromptSummary,
   updatePromptBody,
@@ -62,6 +63,31 @@ describe("defaults per purpose", () => {
   });
 });
 
+describe("promptTitleKey (Vietnamese-aware title uniqueness)", () => {
+  it("folds Vietnamese capitals: \"BẢN\" and \"bản\" are the same title", () => {
+    expect(promptTitleKey("BẢN")).toBe(promptTitleKey("bản"));
+    expect(promptTitleKey("BẢN mẫu")).toBe("bản mẫu");
+  });
+
+  it("keeps diacritics: \"Bàn\" and \"bản\" stay different", () => {
+    expect(promptTitleKey("Bàn")).not.toBe(promptTitleKey("bản"));
+    expect(promptTitleKey("ban")).not.toBe(promptTitleKey("bản"));
+  });
+
+  it("trims and collapses whitespace: \"Đề 15 phút\" equals \"đề  15 PHÚT\"", () => {
+    expect(promptTitleKey("Đề 15 phút")).toBe(promptTitleKey("đề  15 PHÚT"));
+    expect(promptTitleKey("  Đề\t15 \n phút ")).toBe("đề 15 phút");
+  });
+
+  it("NFD input equals NFC input", () => {
+    const nfc = "Bản đề Ôn tập";
+    const nfd = nfc.normalize("NFD");
+    expect(nfd).not.toBe(nfc);
+    expect(promptTitleKey(nfd)).toBe(promptTitleKey(nfc));
+    expect(promptTitleKey(nfd)).toBe(promptTitleKey(nfc).normalize("NFC"));
+  });
+});
+
 describe("resolve body and queries", () => {
   it("accepts only the keys of the prompt's purpose", () => {
     const base = { classId: "c", lessonId: "l" };
@@ -110,7 +136,7 @@ describe("PromptsService error mapping", () => {
   });
 
   it("maps a unique violation on the title index to 409 PROMPT_TITLE_TAKEN", async () => {
-    const db = { $transaction: vi.fn().mockRejectedValue(Object.assign(new Error("unique"), { code: "P2002", meta: { target: "TeacherPrompt_owner_title_active" } })) };
+    const db = { $transaction: vi.fn().mockRejectedValue(Object.assign(new Error("unique"), { code: "P2002", meta: { target: "TeacherPrompt_owner_titleKey_active" } })) };
     const error = await service(db).create(teacher, { purpose: "GENERATE_RESOURCE", title: "Quiz", body: "b" }).catch(toErrorBody);
     expect([error.statusCode, error.code]).toEqual([409, "PROMPT_TITLE_TAKEN"]);
   });
@@ -146,10 +172,86 @@ describe("PromptsService error mapping", () => {
     expect([error.statusCode, error.code, error.details]).toEqual([409, "PROMPT_VERSION_CONFLICT", { currentVersion: 3 }]);
   });
 
+  it("maps a unique violation reported as ownerId/titleKey fields to 409 PROMPT_TITLE_TAKEN", async () => {
+    const db = { $transaction: vi.fn().mockRejectedValue(Object.assign(new Error("unique"), { code: "P2002", meta: { modelName: "TeacherPrompt", target: ["ownerId", "titleKey"] } })) };
+    const error = await service(db).create(teacher, { purpose: "GENERATE_RESOURCE", title: "Quiz", body: "b" }).catch(toErrorBody);
+    expect([error.statusCode, error.code]).toEqual([409, "PROMPT_TITLE_TAKEN"]);
+  });
+
   it("templates expose summaries and versions, never system prompt text", () => {
     const { templates } = service({}).templates();
     expect(templates.map((t) => t.purpose)).toEqual(["GENERATE_RESOURCE", "GENERATE_ASSESSMENT", "DRAFT_LAB_CHALLENGE"]);
     for (const t of templates) expect(Object.keys(t).sort()).toEqual(["promptVersion", "purpose", "summaryEn", "summaryVi"]);
   });
 
+});
+
+/** In-memory TeacherPrompt store with just the calls PromptsService makes for title writes. */
+function titleStore(rows: Array<Record<string, any>>) {
+  const matches = (row: Record<string, any>, where: Record<string, any>) =>
+    Object.entries(where).every(([key, value]) => {
+      if (value && typeof value === "object" && "not" in value) return row[key] !== value.not;
+      return row[key] === value;
+    });
+  let seq = 0;
+  const teacherPrompt = {
+    findFirst: vi.fn(async ({ where }: any) => rows.find((row) => matches(row, where)) ?? null),
+    findMany: vi.fn(async ({ where }: any) => rows.filter((row) => matches(row, where))),
+    count: vi.fn(async ({ where }: any) => rows.filter((row) => matches(row, where)).length),
+    create: vi.fn(async ({ data }: any) => {
+      const row = { id: `new-${++seq}`, pinned: false, archivedAt: null, lastRunAt: null, createdAt: new Date(), updatedAt: new Date(), ...data };
+      rows.push(row);
+      return row;
+    }),
+    update: vi.fn(async ({ where, data }: any) => Object.assign(rows.find((row) => row.id === where.id)!, data)),
+    updateMany: vi.fn(async ({ where, data }: any) => {
+      const hit = rows.filter((row) => matches(row, where));
+      hit.forEach((row) => Object.assign(row, data));
+      return { count: hit.length };
+    }),
+  };
+  const tx = { teacherPrompt, teacherPromptVersion: { create: vi.fn(), deleteMany: vi.fn(), findUnique: vi.fn() }, $executeRaw: vi.fn() };
+  return { rows, db: { ...tx, $transaction: (work: any) => work(tx) } };
+}
+
+describe("PromptsService title key", () => {
+  const teacher = { user: { sub: "teacher-1", role: "TEACHER" } };
+  const row = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
+    id, ownerId: "teacher-1", purpose: "GENERATE_RESOURCE", title, titleKey: promptTitleKey(title), body: "b", defaults: {}, pinned: false,
+    archivedAt: null, version: 1, lastRunAt: null, createdAt: new Date(), updatedAt: new Date(), ...extra,
+  });
+  const create = (s: PromptsService, title: string) => s.create(teacher, { purpose: "GENERATE_RESOURCE", title, body: "b" }).then(() => null, toErrorBody);
+
+  it("create writes titleKey and rejects a Vietnamese-case clash with 409 PROMPT_TITLE_TAKEN", async () => {
+    const { rows, db } = titleStore([row("p1", "BẢN mẫu")]);
+    const s = new PromptsService(db as any);
+    expect((await create(s, "bản  mẫu"))?.code).toBe("PROMPT_TITLE_TAKEN");
+    expect(await create(s, "Bàn mẫu")).toBeNull();
+    expect(rows.at(-1)).toMatchObject({ title: "Bàn mẫu", titleKey: "bàn mẫu" });
+    for (const [args] of db.teacherPrompt.findFirst.mock.calls) if ("titleKey" in args.where) expect(args.where.archivedAt).toBeNull();
+  });
+
+  it("rename compares and rewrites titleKey", async () => {
+    const { rows, db } = titleStore([row("p1", "Đề 15 phút"), row("p2", "Khác")]);
+    const s = new PromptsService(db as any);
+    expect((await s.update("p2", teacher, { expectedVersion: 1, title: "ĐỀ 15 PHÚT" }).then(() => null, toErrorBody))?.code).toBe("PROMPT_TITLE_TAKEN");
+    await s.update("p2", teacher, { expectedVersion: 1, title: "Đề Mới" });
+    expect(rows[1]).toMatchObject({ title: "Đề Mới", titleKey: "đề mới", version: 2 });
+  });
+
+  it("duplicate skips names taken in another Vietnamese case", async () => {
+    const { rows, db } = titleStore([row("p1", "Ôn tập"), row("p2", "ÔN TẬP (BẢN SAO)")]);
+    const view = await new PromptsService(db as any).duplicate("p1", teacher);
+    expect(view.title).toBe("Ôn tập (bản sao 2)");
+    expect(rows.at(-1)?.titleKey).toBe("ôn tập (bản sao 2)");
+  });
+
+  it("unarchive into a Vietnamese-case clash is 409 PROMPT_TITLE_TAKEN; otherwise it rewrites titleKey", async () => {
+    const { rows, db } = titleStore([row("p1", "BẢN cũ", { archivedAt: new Date(), titleKey: "bẢn cũ" }), row("p2", "bản cũ")]);
+    const s = new PromptsService(db as any);
+    expect((await s.unarchive("p1", teacher).then(() => null, toErrorBody))?.code).toBe("PROMPT_TITLE_TAKEN");
+    rows[1].archivedAt = new Date();
+    await s.unarchive("p1", teacher);
+    expect(rows[0]).toMatchObject({ archivedAt: null, titleKey: "bản cũ" });
+  });
 });

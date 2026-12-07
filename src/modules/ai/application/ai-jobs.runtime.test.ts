@@ -258,6 +258,7 @@ describe("POST classes/:id/ai-jobs", () => {
     const error = await create().then(() => null, (e) => e); // 21st
     expect(error?.response).toMatchObject({ code: "AI_QUOTA_EXCEEDED" });
     expect(error.response.resetsAt).toBe(new Date(store.aiJob.rows.find((r: Row) => r.id === "old-0").createdAt.getTime() + 24 * 3600_000).toISOString());
+    expect(error.response.details).toEqual({ purpose: "GENERATE_RESOURCE", resetsAt: error.response.resetsAt });
     expect(await service.quota({ user: OWNER }, {})).toMatchObject({ purpose: "GENERATE_RESOURCE", dailyLimit: 20, usedLast24h: 20, activeJobs: 1, concurrencyLimit: 2 });
     expect(await service.quota({ user: OWNER }, { purpose: "GENERATE_RESOURCE" })).toMatchObject({ usedLast24h: 20 });
   });

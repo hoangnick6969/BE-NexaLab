@@ -27,7 +27,8 @@ model TeacherPrompt {
   ownerId       String
   owner         User                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   purpose       TeacherPromptPurpose
-  title         String               // 1..120, trimmed; unique per owner among non-archived prompts (case-insensitive)
+  title         String               // 1..120, trimmed; unique per owner among non-archived prompts by titleKey
+  titleKey      String               // promptTitleKey(title), written by the service on every title write (rule below)
   body          String               // template, 1..1000 chars before resolution
   /// Request-form defaults for the purpose, validated by the purpose's defaults schema (below). {} when none.
   defaults      Json                 @default("{}")
@@ -96,7 +97,7 @@ model PromptMessage {
 
 Rules:
 - A save that changes `title`, `body` or `defaults` writes `TeacherPromptVersion(version = prompt.version + 1)` and bumps `prompt.version` in one transaction. Pin, archive and **unarchive** do not create versions. **Version restore** (`…/versions/:version/restore`) always creates a new version. The two words are kept apart in routes and UI: "Khôi phục từ lưu trữ" (unarchive) vs "Dùng lại phiên bản này" (version restore).
-- Title uniqueness is enforced by the database, not only by a read-then-write check: the migration adds a raw-SQL partial unique index `CREATE UNIQUE INDEX "TeacherPrompt_owner_title_active" ON "TeacherPrompt" ("ownerId", lower("title")) WHERE "archivedAt" IS NULL;`. A unique violation on create, rename, duplicate or unarchive maps to 409 `PROMPT_TITLE_TAKEN`.
+- Title uniqueness is Vietnamese-aware and enforced by the database, not only by a read-then-write check. Two titles are the same when, after trimming, collapsing every whitespace run to one space, Unicode NFC normalization and `toLocaleLowerCase("vi")`, they are identical; diacritics are kept ("BẢN" = "bản", "bàn" ≠ "bản"). The service computes this as `TeacherPrompt.titleKey` (`promptTitleKey` in `prompts-contract.ts`) on create, rename, duplicate, version restore and unarchive, and every pre-check compares `titleKey`; SQL `lower()` is not used because it folds only ASCII on a C-locale database. Backstop: raw-SQL partial unique index `"TeacherPrompt_owner_titleKey_active"` on `("ownerId", "titleKey") WHERE "archivedAt" IS NULL` (migration `20261207140000_tai08_prompt_title_key`, which replaced the earlier `lower("title")` index). A unique violation on create, rename, duplicate, version restore or unarchive maps to 409 `PROMPT_TITLE_TAKEN`.
 - Limits: 200 non-archived prompts per teacher (`PROMPT_LIMIT_REACHED` 409, checked under an advisory lock `prompt-owner:<ownerId>`), 50 versions kept per prompt (oldest pruned, except v1; a pruned version answers 404 `PROMPT_VERSION_NOT_FOUND`), 100 threads per teacher (`THREAD_LIMIT_REACHED` 409, the teacher deletes old ones), 200 messages per thread (`THREAD_FULL` 409; each question adds 2 rows, so the check is `count + 2 <= 200` under an advisory lock `prompt-thread:<threadId>`).
 - Deleting a prompt deletes its versions; its threads stay with `promptId = null`.
 - **Deleting a thread (or all threads)**, in one transaction: cancel every non-terminal `TEACHER_PROMPT_ASSIST` job of the thread through the shared cancel function (refund included), then redact those jobs (below), then delete the thread (messages cascade). The runner writes the AI message with `updateMany({ where: { aiJobId } })`, so a message deleted meanwhile is a no-op, never an exception.
@@ -238,7 +239,7 @@ For `prompt-assist@1` it returns `{ answer: "Gợi ý (giả lập): …", sugge
 | Code | HTTP | When |
 |---|---|---|
 | PROMPT_NOT_FOUND | 404 | Prompt missing or not the caller's |
-| PROMPT_TITLE_TAKEN | 409 | Same title (case-insensitive) among the caller's non-archived prompts |
+| PROMPT_TITLE_TAKEN | 409 | Same title (Vietnamese-aware case, whitespace and NFC folding; diacritics kept) among the caller's non-archived prompts |
 | PROMPT_VERSION_CONFLICT | 409 | `expectedVersion` stale |
 | PROMPT_VERSION_NOT_FOUND | 404 | Version never existed or was pruned |
 | RUNNER_UNAVAILABLE | job failureCode | Watchdog failed a Q&A job left PENDING because no runner picked it up; credits refunded |
