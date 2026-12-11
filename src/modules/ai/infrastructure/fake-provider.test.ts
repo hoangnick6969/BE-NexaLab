@@ -3,7 +3,8 @@ import { AiProviderError } from "../application/ai-provider";
 import { parseAiConfig } from "../application/ai-config";
 import { buildGenerateResourceUser, GENERATE_RESOURCE_SYSTEM, type InputSnapshotV1 } from "../application/generate-resource-prompt";
 import { createAiProvider } from "./create-provider";
-import { FakeAiProvider } from "./fake-provider";
+import { buildPromptAssistUser, PROMPT_ASSIST_SYSTEM, type PromptAssistSnapshotV1 } from "../application/prompt-assist-prompt";
+import { FAKE_PROMPT_ASSIST_SUFFIX, FAKE_PROMPT_ASSIST_USAGE, FakeAiProvider } from "./fake-provider";
 import { GeminiProvider } from "./gemini-provider";
 
 const snapshot = (targetKind: string, itemCount: number, difficulty: string | null = null): InputSnapshotV1 => ({
@@ -82,5 +83,39 @@ describe("createAiProvider", () => {
     expect(createAiProvider(parseAiConfig(env({ AI_PROVIDER: "gemini", GEMINI_API_KEY: "k", GEMINI_MODEL: "m" })))).toBeInstanceOf(GeminiProvider);
     expect(createAiProvider(parseAiConfig(env({})))).toBeNull();
     expect(createAiProvider(parseAiConfig(env({ AI_PROVIDER: "gemini" })))).toBeNull();
+  });
+});
+
+describe("FakeAiProvider prompt-assist@1 (TAI-08 P2)", () => {
+  const assist = (question: string, promptDraft = "Tạo {so_muc} câu hỏi về {bai_hoc}"): PromptAssistSnapshotV1 => ({
+    lesson: { id: "lesson-ohm", title: "Định luật Ohm", grade: 8, subject: null, passages: [{ id: "P1", text: "I = U/R" }], outcomes: [] },
+    promptPurpose: "GENERATE_RESOURCE", history: [], question, promptDraft,
+  });
+  const ask = (fake: FakeAiProvider, s: PromptAssistSnapshotV1) => fake.generate({ system: PROMPT_ASSIST_SYSTEM, user: buildPromptAssistUser(s), maxTokens: 100, timeoutMs: 1000 });
+
+  it("returns a canned answer and the draft plus the fixed suggestion, deterministic per snapshot, with fixed token usage", async () => {
+    const fake = new FakeAiProvider();
+    const a = await ask(fake, assist("Làm sao để câu hỏi khó hơn?"));
+    const b = await ask(fake, assist("Làm sao để câu hỏi khó hơn?"));
+    const c = await ask(fake, assist("Câu khác"));
+    const parsed = JSON.parse(a.text);
+    expect(parsed.answer).toMatch(/^Gợi ý \(giả lập\): /);
+    expect(parsed.suggestedPrompt).toBe(`Tạo {so_muc} câu hỏi về {bai_hoc}${FAKE_PROMPT_ASSIST_SUFFIX}`);
+    expect(a.text).toBe(b.text);
+    expect(c.text).not.toBe(a.text);
+    expect([a.inputTokens, a.outputTokens]).toEqual([FAKE_PROMPT_ASSIST_USAGE.inputTokens, FAKE_PROMPT_ASSIST_USAGE.outputTokens]);
+    expect(JSON.parse((await ask(fake, assist("q", ""))).text).suggestedPrompt).toBe(FAKE_PROMPT_ASSIST_SUFFIX.trim());
+    expect(JSON.parse((await ask(fake, assist("q", "x".repeat(1000)))).text).suggestedPrompt).toHaveLength(1000);
+  });
+
+  it("fails on #fail, returns an empty answer on #invalid and puts a phone number in answer and suggestion on #phone", async () => {
+    const fake = new FakeAiProvider();
+    await expect(ask(fake, assist("thử #fail"))).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    expect(JSON.parse((await ask(fake, assist("thử #invalid"))).text)).toEqual({ answer: "", suggestedPrompt: null });
+    const phone = JSON.parse((await ask(fake, assist("thử #phone"))).text);
+    expect(phone.answer).toContain("0912 345 678");
+    expect(phone.suggestedPrompt).toContain("0912 345 678");
+    fake.promptAssist = () => "not json";
+    expect((await ask(fake, assist("q"))).text).toBe("not json");
   });
 });

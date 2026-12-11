@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { AiProviderError, type AiGenerateInput, type AiGenerateResult, type AiProvider } from "../application/ai-provider";
+import type { PromptAssistSnapshotV1 } from "../application/prompt-assist-prompt";
 import type { InputSnapshotV1 } from "../application/generate-resource-prompt";
 import type { AssessPromptPayload } from "../application/assessment-privacy";
 import type { LabChallengeSnapshotV1 } from "../application/lab-challenge-prompt";
@@ -17,6 +19,13 @@ export type FakeLabChallengeFixture = (snapshot: Omit<LabChallengeSnapshotV1, "i
 /** Test hook for GENERATE_ASSESSMENT (TAI7-T5): return an object (serialized as JSON) or a raw string to send back verbatim. */
 export type FakeAssessmentDraftFixture = (snapshot: Omit<AssessmentSnapshotV1, "instruction">) => unknown;
 
+/** Test hook for TEACHER_PROMPT_ASSIST (TAI-08 P2): return an object (serialized as JSON) or a raw string to send back verbatim. */
+export type FakePromptAssistFixture = (snapshot: PromptAssistSnapshotV1) => unknown;
+
+/** Fixed token usage of a canned Q&A answer, so credit settlement is deterministic (1 credit at the baseline price). */
+export const FAKE_PROMPT_ASSIST_USAGE = { inputTokens: 120, outputTokens: 80 } as const;
+export const FAKE_PROMPT_ASSIST_SUFFIX = "\nYêu cầu thêm: tăng độ khó ở 3 câu cuối.";
+
 const DIFFICULTIES = ["FOUNDATION", "STANDARD", "ADVANCED"] as const;
 
 /**
@@ -30,6 +39,8 @@ const DIFFICULTIES = ["FOUNDATION", "STANDARD", "ADVANCED"] as const;
 export class FakeAiProvider implements AiProvider {
   readonly name = "fake" as const;
   readonly calls: AiGenerateInput[] = [];
+  /** TAI-08 P2 override for `prompt-assist@1` answers (negative tests). */
+  public promptAssist: FakePromptAssistFixture | null = null;
 
   constructor(
     public mode: FakeAiMode = "ok",
@@ -51,6 +62,8 @@ export class FakeAiProvider implements AiProvider {
     if (this.mode === "empty") throw new AiProviderError("OUTPUT_SCHEMA_INVALID");
 
     const data = readData(input.user) as Record<string, unknown>;
+    // TAI-08 P2: only the prompt-assist snapshot has a `question` string and a `history` array.
+    if (typeof data.question === "string" && Array.isArray(data.history)) return this.promptAssistAnswer(data as unknown as PromptAssistSnapshotV1);
     // TAI7-T5: the exam blueprint is the only payload with `blueprint` and `assessmentType`.
     if (typeof data.assessmentType === "string" && data.blueprint) return reply(this.assessmentPaper(data as unknown as Omit<AssessmentSnapshotV1, "instruction">));
     if (Array.isArray(data.models) && typeof data.proposalCount === "number") return reply(this.labProposals(data as unknown as Omit<LabChallengeSnapshotV1, "instruction">));
@@ -151,6 +164,26 @@ export class FakeAiProvider implements AiProvider {
     });
     const lab = snapshot.blueprint.lab ? { prompt: `Thực hành trong phòng Lab "${snapshot.blueprint.lab.labTitle}": ${snapshot.blueprint.lab.objective}`, sourceRefs: ref(0) } : null;
     return JSON.stringify({ mcq, written, lab });
+  }
+
+  /**
+   * Canned `prompt-assist@1` answer, deterministic per snapshot (so per inputDigest), with fixed token usage. Question
+   * hooks for failure-state tests: `#fail` makes the call fail (INTERNAL_ERROR, not retried), `#invalid` returns an empty
+   * answer (OUTPUT_VALIDATION_FAILED), `#phone` puts a phone number in the answer (masked) and in the suggestion (dropped).
+   */
+  private promptAssistAnswer(snapshot: PromptAssistSnapshotV1): AiGenerateResult {
+    const usage = { ...FAKE_PROMPT_ASSIST_USAGE, requestId: `fake-${this.calls.length}` };
+    if (snapshot.question.includes("#fail")) throw new AiProviderError("INTERNAL_ERROR");
+    if (this.promptAssist) {
+      const fixed = this.promptAssist(snapshot);
+      return { text: typeof fixed === "string" ? fixed : JSON.stringify(fixed), ...usage };
+    }
+    if (snapshot.question.includes("#invalid")) return { text: JSON.stringify({ answer: "", suggestedPrompt: null }), ...usage };
+    const tag = createHash("sha256").update(JSON.stringify(snapshot)).digest("hex").slice(0, 8);
+    const phone = snapshot.question.includes("#phone") ? " Liên hệ 0912 345 678 nếu cần." : "";
+    const answer = `Gợi ý (giả lập): với bài "${snapshot.lesson.title}", hãy nêu rõ số câu, mức độ và dạng câu hỏi; thêm yêu cầu tăng độ khó ở 3 câu cuối.${phone} [${tag}]`;
+    const suggestedPrompt = `${snapshot.promptDraft}${FAKE_PROMPT_ASSIST_SUFFIX}${phone}`.trim().slice(0, 1000);
+    return { text: JSON.stringify({ answer, suggestedPrompt }), ...usage };
   }
 
   private assess(payload: AssessPromptPayload): string {

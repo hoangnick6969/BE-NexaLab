@@ -34,15 +34,33 @@ import {
   type CriterionResult,
   type SuggestionStatus,
 } from "./assessment-suggestion";
+import { PROMPT_ASSIST_PURPOSE } from "./ai-job-contract";
+import { buildPromptAssistUser, PROMPT_ASSIST_JSON_SCHEMA, PROMPT_ASSIST_MAX_OUTPUT_TOKENS, PROMPT_ASSIST_SYSTEM } from "./prompt-assist-prompt";
+import { historyPolicyViolation, isPromptAssistSnapshot, processPromptAssistOutput } from "./prompt-assist";
 
 export const RUNNER_TIMINGS = { pollMs: 2_000, sweepMs: 30_000, leaseMs: 90_000, providerTimeoutMs: 60_000 } as const;
 export const MAX_ATTEMPTS = 2;
-const SUPPORTED_PURPOSES = ["GENERATE_RESOURCE", "ASSESS_SUBMISSION", "DRAFT_LAB_CHALLENGE", ASSESSMENT_PURPOSE];
+const SUPPORTED_PURPOSES = ["GENERATE_RESOURCE", "ASSESS_SUBMISSION", "DRAFT_LAB_CHALLENGE", ASSESSMENT_PURPOSE, PROMPT_ASSIST_PURPOSE];
 
 type FailureCode =
   | "PROVIDER_UNAVAILABLE" | "PROVIDER_TIMEOUT" | "OUTPUT_SCHEMA_INVALID" | "OUTPUT_VALIDATION_FAILED" | "LESSON_UNAVAILABLE" | "INTERNAL_ERROR"
-  | "SUBMISSION_UNAVAILABLE" | typeof PRIVACY_GUARD_FAILURE;
-type Claimed = { id: string; attempt: number };
+  | "SUBMISSION_UNAVAILABLE" | typeof PRIVACY_GUARD_FAILURE | "INPUT_POLICY_REJECTED";
+/** `purpose` is set by claim() and sweep(); a TEACHER_PROMPT_ASSIST job mirrors every transition onto its PromptMessage. */
+type Claimed = { id: string; attempt: number; purpose?: string };
+
+/**
+ * True when this process runs the job runner (a provider is configured and AI_RUNNER_ENABLED is not false). TAI-08 P2:
+ * Q&A message creation answers 503 AI_PROVIDER_NOT_CONFIGURED otherwise, so no answer can wait for a runner that never starts.
+ */
+export const runnerActive = (config: AiConfig, provider: AiProvider | null) => !!provider && config.runnerEnabled;
+
+/**
+ * TAI-08 "no stuck message": the AI PromptMessage of a Q&A job follows the job status in the same transaction. updateMany
+ * by aiJobId, so a message already deleted with its thread is 0 rows, never an error. Other purposes have no message.
+ */
+async function mirrorMessage(tx: any, claimed: Pick<Claimed, "id" | "purpose">, status: "PENDING" | "RUNNING" | "FAILED") {
+  if (claimed.purpose === PROMPT_ASSIST_PURPOSE) await tx.promptMessage.updateMany({ where: { aiJobId: claimed.id }, data: { status } });
+}
 type Usage = { inputTokens: number; outputTokens: number } | null;
 
 /** Retry decision of the state machine: retryable failures go back to PENDING while attempts remain. */
@@ -82,7 +100,7 @@ export class AiJobRunner implements OnModuleInit, OnModuleDestroy {
 
   /** Starts only when a provider is configured and AI_RUNNER_ENABLED is not false; otherwise jobs stay PENDING. */
   onModuleInit() {
-    if (!this.provider || !this.config.runnerEnabled) return;
+    if (!runnerActive(this.config, this.provider)) return;
     void this.sweep().catch((error) => this.logger.warn(`sweep failed: ${(error as Error).name}`));
     this.timers.push(setInterval(() => void this.tick(), RUNNER_TIMINGS.pollMs).unref());
     this.timers.push(setInterval(() => void this.sweep().catch((error) => this.logger.warn(`sweep failed: ${(error as Error).name}`)), RUNNER_TIMINGS.sweepMs).unref());
@@ -115,19 +133,30 @@ export class AiJobRunner implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** PENDING -> RUNNING for the oldest job; update count 1 means this instance won the claim. */
+  /**
+   * PENDING -> RUNNING for the oldest job; update count 1 means this instance won the claim. A TEACHER_PROMPT_ASSIST claim
+   * runs in a transaction so its message turns RUNNING together with the job.
+   */
   async claim(at: Date): Promise<Claimed | null> {
     const candidate = await this.db.aiJob.findFirst({
       where: { status: "PENDING", purpose: { in: SUPPORTED_PURPOSES } },
       orderBy: { createdAt: "asc" },
-      select: { id: true, attemptCount: true, startedAt: true },
+      select: { id: true, attemptCount: true, startedAt: true, purpose: true },
     });
     if (!candidate) return null;
-    const result = await this.db.aiJob.updateMany({
-      where: { id: candidate.id, status: "PENDING", attemptCount: candidate.attemptCount },
-      data: { status: "RUNNING", leaseUntil: new Date(at.getTime() + RUNNER_TIMINGS.leaseMs), attemptCount: { increment: 1 }, startedAt: candidate.startedAt ?? at },
-    });
-    return result.count === 1 ? { id: candidate.id, attempt: candidate.attemptCount + 1 } : null;
+    const update = (db: any) =>
+      db.aiJob.updateMany({
+        where: { id: candidate.id, status: "PENDING", attemptCount: candidate.attemptCount },
+        data: { status: "RUNNING", leaseUntil: new Date(at.getTime() + RUNNER_TIMINGS.leaseMs), attemptCount: { increment: 1 }, startedAt: candidate.startedAt ?? at },
+      });
+    const claimed: Claimed = { id: candidate.id, attempt: candidate.attemptCount + 1, purpose: candidate.purpose };
+    if (candidate.purpose !== PROMPT_ASSIST_PURPOSE) return (await update(this.db)).count === 1 ? claimed : null;
+    const won = await this.db.$transaction(async (tx: any) => {
+      if ((await update(tx)).count !== 1) return false;
+      await mirrorMessage(tx, claimed, "RUNNING");
+      return true;
+    }, TX_LIMITS);
+    return won ? claimed : null;
   }
 
   private async process(claimed: Claimed, now: () => Date) {
@@ -136,6 +165,7 @@ export class AiJobRunner implements OnModuleInit, OnModuleDestroy {
     if (job.purpose === "ASSESS_SUBMISSION") return this.processAssessment(claimed, job, now);
     if (job.purpose === "DRAFT_LAB_CHALLENGE") return this.processLabChallenge(claimed, job, now);
     if (job.purpose === ASSESSMENT_PURPOSE) return this.processAssessmentDraft(claimed, job, now);
+    if (job.purpose === PROMPT_ASSIST_PURPOSE) return this.processPromptAssist({ ...claimed, purpose: PROMPT_ASSIST_PURPOSE }, job, now);
     const lesson = await this.db.lesson.findUnique({ where: { id: job.lessonId }, select: { id: true } });
     if (!lesson) return this.fail(claimed, "LESSON_UNAVAILABLE", null, [], now());
 
@@ -295,6 +325,64 @@ export class AiJobRunner implements OnModuleInit, OnModuleDestroy {
     return this.succeedAssessment(claimed, job, verified.status, verified.criterionResults, [], usage, now());
   }
 
+  /**
+   * TAI-08 P2 TEACHER_PROMPT_ASSIST. Built from the stored snapshot only, finished without AiJobItem rows (like
+   * ASSESS_SUBMISSION). The snapshot guard re-runs PL-01/PL-02 on the history before any provider call (a match fails
+   * INPUT_POLICY_REJECTED with refund); the output is parsed strictly, PL-01/PL-02 in the answer are masked and a
+   * suggestion with personal data is dropped. Every failure goes through fail(), which mirrors the message status.
+   */
+  private async processPromptAssist(claimed: Claimed, job: any, now: () => Date) {
+    const snapshot = job.inputSnapshot;
+    if (!isPromptAssistSnapshot(snapshot)) return this.fail(claimed, "INTERNAL_ERROR", null, [], now());
+    const lesson = await this.db.lesson.findUnique({ where: { id: job.lessonId }, select: { id: true } });
+    if (!lesson) return this.fail(claimed, "LESSON_UNAVAILABLE", null, [], now());
+    if (historyPolicyViolation(snapshot)) {
+      this.logger.warn(`job ${job.id} attempt ${claimed.attempt}: INPUT_POLICY_REJECTED`);
+      return this.fail(claimed, "INPUT_POLICY_REJECTED", null, [], now());
+    }
+    let text: string;
+    let usage: Usage = null;
+    try {
+      await this.respectMinInterval();
+      const result = await this.provider!.generate({
+        system: PROMPT_ASSIST_SYSTEM,
+        user: buildPromptAssistUser(snapshot),
+        maxTokens: PROMPT_ASSIST_MAX_OUTPUT_TOKENS,
+        timeoutMs: RUNNER_TIMINGS.providerTimeoutMs,
+        responseSchema: PROMPT_ASSIST_JSON_SCHEMA as unknown as Record<string, unknown>,
+      });
+      text = result.text;
+      usage = { inputTokens: result.inputTokens, outputTokens: result.outputTokens };
+      this.logger.log(`job ${job.id} attempt ${claimed.attempt}: provider ok, request ${result.requestId ?? "-"}, tokens ${result.inputTokens}/${result.outputTokens}`);
+    } catch (error) {
+      const code: FailureCode = error instanceof AiProviderError ? error.code : "INTERNAL_ERROR";
+      this.logger.warn(`job ${job.id} attempt ${claimed.attempt}: ${code}`);
+      return this.fail(claimed, code, null, [], now());
+    }
+    const output = processPromptAssistOutput(text);
+    if (!output.ok) return this.fail(claimed, output.code, usage, [], now());
+    return this.succeedPromptAssist(claimed, output.answer, output.suggestedPrompt, output.flags, usage, now());
+  }
+
+  /** RUNNING -> SUCCEEDED, the AI message gets its answer and suggestion, and the reservation settles for one unit. */
+  async succeedPromptAssist(claimed: Claimed, answer: string, suggestedPrompt: string | null, flags: string[], usage: Usage, at: Date) {
+    await this.db.$transaction(async (tx: any) => {
+      const tokenData = await this.tokens(tx, claimed.id, usage);
+      const result = await tx.aiJob.updateMany({
+        where: { id: claimed.id, status: "RUNNING", attemptCount: claimed.attempt },
+        data: { status: "SUCCEEDED", completedAt: at, leaseUntil: null, failureCode: null, ...tokenData },
+      });
+      if (result.count !== 1) return this.recordCancelledUsage(tx, claimed, usage);
+      // 0 rows when the thread was deleted meanwhile: the job still settles, nothing throws.
+      await tx.promptMessage.updateMany({ where: { aiJobId: claimed.id }, data: { body: answer, suggestedPrompt, status: "SUCCEEDED" } });
+      const settled = await this.settle(tx, claimed.id, { kind: "SETTLE", validCount: 1 });
+      await audit(tx, {
+        actor: null, action: "ai_job.complete", targetType: "AiJob", targetId: claimed.id,
+        after: { status: "SUCCEEDED", failureCode: null, validCount: 1, droppedCount: flags.includes("SUGGESTION_DROPPED_PERSONAL_DATA") ? 1 : 0, ...tokenData, ...settled },
+      });
+    }, TX_LIMITS);
+  }
+
   /** RUNNING -> SUCCEEDED with exactly one immutable suggestion, conditional on the claimed attempt. */
   async succeedAssessment(claimed: Claimed, job: any, status: SuggestionStatus, criterionResults: CriterionResult[], flags: string[], usage: Usage, at: Date) {
     await this.db.$transaction(async (tx: any) => {
@@ -365,6 +453,7 @@ export class AiJobRunner implements OnModuleInit, OnModuleDestroy {
         : { status: "FAILED", failureCode: code, completedAt: at, leaseUntil: null, droppedItems: dropped, ...tokenData };
       const result = await tx.aiJob.updateMany({ where: { id: claimed.id, status: "RUNNING", attemptCount: claimed.attempt }, data });
       if (result.count !== 1) return this.recordCancelledUsage(tx, claimed, usage);
+      await mirrorMessage(tx, claimed, next);
       if (next === "FAILED") {
         // Any system or validation failure refunds the whole reservation, whatever tokens were spent.
         const settled = await this.settle(tx, claimed.id, { kind: "REFUND" });
@@ -384,7 +473,7 @@ export class AiJobRunner implements OnModuleInit, OnModuleDestroy {
   async sweep(at = new Date()) {
     const expired = await this.db.aiJob.findMany({
       where: { status: "RUNNING", leaseUntil: { lt: at } },
-      select: { id: true, attemptCount: true },
+      select: { id: true, attemptCount: true, purpose: true },
       take: 100,
     });
     for (const job of expired) {
@@ -394,6 +483,7 @@ export class AiJobRunner implements OnModuleInit, OnModuleDestroy {
           where: { id: job.id, status: "RUNNING", attemptCount: job.attemptCount, leaseUntil: { lt: at } },
           data: requeue ? { status: "PENDING", leaseUntil: null } : { status: "FAILED", failureCode: "INTERNAL_ERROR", completedAt: at, leaseUntil: null },
         });
+        if (result.count === 1) await mirrorMessage(tx, job, requeue ? "PENDING" : "FAILED");
         if (result.count === 1 && !requeue) {
           const settled = await this.settle(tx, job.id, { kind: "REFUND" });
           await audit(tx, { actor: null, action: "ai_job.complete", targetType: "AiJob", targetId: job.id, after: { status: "FAILED", failureCode: "INTERNAL_ERROR", validCount: 0, droppedCount: 0, ...settled } });

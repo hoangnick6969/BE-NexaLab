@@ -19,6 +19,7 @@ import { AdminModule } from "./modules/admin/admin.module";
 import { NotificationsModule } from "./modules/notifications/notifications.module";
 import { StudentAiModule } from "./modules/student-ai/student-ai.module";
 import { AiModule } from "./modules/ai/ai.module";
+import { PaymentsModule } from "./modules/payments/payments.module";
 
 /**
  * Composition root. DbModule and CommonModule are global (Db, RequestRateLimiter); every feature module under
@@ -47,6 +48,7 @@ import { AiModule } from "./modules/ai/ai.module";
     AdminModule,
     NotificationsModule,
     AiModule,
+    PaymentsModule,
   ],
 })
 export class AppModule {}

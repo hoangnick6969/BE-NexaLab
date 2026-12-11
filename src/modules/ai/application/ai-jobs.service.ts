@@ -25,6 +25,7 @@ import {
   listAiJobsQuery,
   normalizeCreateBody,
   outcomeNotInLesson,
+  PROMPT_ASSIST_PURPOSE,
   PROVIDER_SIDE_FAILURES,
   quotaQuery,
   toAiJobView,
@@ -33,7 +34,8 @@ import {
   type NormalizedAiRequest,
 } from "./ai-job-contract";
 import { AI_CONFIG, AI_PROVIDER, type AiProvider } from "./ai-provider";
-import { quotaUsage } from "./ai-quota";
+import { cancelAiJob } from "./ai-job-cancel";
+import { promptAssistLimits, quotaUsage } from "./ai-quota";
 import { confirmedCreditsRequired } from "./credits-contract";
 import { AiCreditsService } from "./credits.service";
 import { AiLabChallengesService } from "./ai-lab-challenges.service";
@@ -144,6 +146,7 @@ export class AiJobsService {
     const actorId = req.user.sub as string;
     // confirmedCredits is part of the replay hash only when it was sent, so existing credit-free requests hash as before.
     const ctx = { actorId, key, scope: `POST classes/${classId}/ai-jobs`, payload: { ...request, confirmedCredits: credits ? body.confirmedCredits : undefined } };
+    if (credits) await credits.ensureStarter(actorId);
     return idempotent(this.db, ctx, async (tx) => {
       // Per-actor, per-purpose lock: two concurrent creates at the limit cannot both pass.
       await lock(tx, `ai-quota:${actorId}:${request.purpose}`);
@@ -201,6 +204,8 @@ export class AiJobsService {
       include: { items: { orderBy: { position: "asc" }, include: { decisions: { orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1 } } } },
     });
     if (!job) throw aiJobNotFound();
+    // TAI-08 P2: Q&A turns are read through the thread routes only, never through Studio's job routes.
+    if (job.purpose === PROMPT_ASSIST_PURPOSE) throw aiJobNotFound();
     if (job.purpose === "ASSESS_SUBMISSION") return this.assessmentJobView(job);
     if (job.purpose === LAB_CHALLENGE_PURPOSE) return this.lab.detail(job);
     if (job.purpose === ASSESSMENT_PURPOSE) return this.drafts.detail(job);
@@ -338,25 +343,19 @@ export class AiJobsService {
     return this.lab.apply(classId, jobId, itemId, req);
   }
 
-  /** PENDING/RUNNING -> CANCELLED. Idempotent on an already cancelled job; 409 from any other terminal state. */
+  /**
+   * PENDING/RUNNING -> CANCELLED. Idempotent on an already cancelled job; 409 from any other terminal state. The
+   * transition itself is the shared cancelAiJob (TAI-08 P2); a TEACHER_PROMPT_ASSIST job answers 404 here (the thread
+   * route cancels it after its own ownership check).
+   */
   async cancel(classId: string, jobId: string, req: any) {
     await ownedClass(this.db, classId, req.user);
     for (let attempt = 0; attempt < 3; attempt++) {
-      const job = await this.db.aiJob.findFirst({ where: { id: jobId, classId }, select: { status: true } });
-      if (!job) throw aiJobNotFound();
+      const job = await this.db.aiJob.findFirst({ where: { id: jobId, classId }, select: { status: true, purpose: true } });
+      if (!job || job.purpose === PROMPT_ASSIST_PURPOSE) throw aiJobNotFound();
       if (job.status === "CANCELLED") return this.get(classId, jobId, req);
       if (TERMINAL.has(job.status)) throw aiJobNotCancellable();
-      const cancelled = await this.db.$transaction(async (tx: any) => {
-        const result = await tx.aiJob.updateMany({
-          where: { id: jobId, classId, status: job.status },
-          data: { status: "CANCELLED", cancelledAt: new Date(), leaseUntil: null },
-        });
-        if (result.count !== 1) return false;
-        // TAI-05: a cancelled job refunds in full in this same transaction (a late provider result is discarded).
-        const settled = this.credits ? await this.credits.finalize(tx, jobId, { kind: "REFUND" }) : {};
-        await audit(tx, { actor: req.user, action: "ai_job.cancel", targetType: "AiJob", targetId: jobId, after: { fromStatus: job.status, ...settled } });
-        return true;
-      });
+      const cancelled = await this.db.$transaction((tx: any) => cancelAiJob(tx, this.credits, { id: jobId, classId, fromStatus: job.status, purpose: job.purpose }, req.user));
       if (cancelled) return this.get(classId, jobId, req);
       // The runner moved the job between our read and update; read again.
     }
@@ -365,7 +364,11 @@ export class AiJobsService {
 
   async quota(req: any, rawQuery: unknown) {
     const { purpose } = quotaQuery.parse(rawQuery ?? {});
-    const limits = purpose === "ASSESS_SUBMISSION" ? { daily: this.assessment.dailyLimit, concurrency: null } : purpose === LAB_CHALLENGE_PURPOSE ? this.lab.limits : undefined;
+    const limits =
+      purpose === "ASSESS_SUBMISSION" ? { daily: this.assessment.dailyLimit, concurrency: null }
+      : purpose === LAB_CHALLENGE_PURPOSE ? this.lab.limits
+      : purpose === PROMPT_ASSIST_PURPOSE ? promptAssistLimits(this.config)
+      : undefined;
     const usage = await quotaUsage(this.db, req.user.sub, purpose as AiPurpose, this.config, new Date(), limits);
     return { ...usage, resetsAt: usage.resetsAt?.toISOString() ?? null };
   }

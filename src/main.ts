@@ -8,6 +8,7 @@ import cookieParser from "cookie-parser";
 import express from "express";
 import { AppModule } from "./app.module";
 import { Errors } from "./common/errors";
+import { capturePaymentRawBody } from "./common/payment-raw-body";
 import { quizOpenApiSchemas } from "./modules/learning/interface/quiz-contract";
 import { labHintOpenApiSchemas } from "./modules/labs/interface/hint-contract";
 async function bootstrap() {
@@ -18,8 +19,11 @@ async function bootstrap() {
   )
     throw new Error("Cần JWT_SECRET ngẫu nhiên ít nhất 32 ký tự");
   const app = await NestFactory.create(AppModule, { bodyParser: false });
+  // Render (and any other reverse proxy) sets TRUST_PROXY=true so req.ip is the client, not the proxy.
+  if (process.env.TRUST_PROXY === "true") app.getHttpAdapter().getInstance().set("trust proxy", 1);
   // Structured class-resource CSV is transported as JSON and capped by its route contract at 1 MB.
-  app.use(express.json({ limit: "3mb" }));
+  // Payment IPN/webhooks keep the exact bytes (req.rawBody) so signature checks are not re-serialized JSON.
+  app.use(express.json({ limit: "3mb", verify: capturePaymentRawBody }));
   app.use(express.urlencoded({ extended: true, limit: "100kb" }));
   app.use(helmet());
   // Perf review 2026-11-16 item 8: gzip JSON responses (GET /api/labs is ~85 KB raw). Skips small bodies (threshold 1 KB) and

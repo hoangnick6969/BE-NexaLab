@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ZodError } from "zod";
-import { createAiJobBody, normalizeCreateBody, toAiJobView } from "./ai-job-contract";
+import { toErrorBody } from "../../../common/errors";
+import { aiQuotaExceeded, createAiJobBody, normalizeCreateBody, toAiJobView } from "./ai-job-contract";
 
 const base = { purpose: "GENERATE_RESOURCE", targetKind: "TEST", lessonId: "lesson-circuit", itemCount: 10 };
 const fails = (body: unknown) => expect(() => createAiJobBody.parse(body)).toThrow(ZodError);
@@ -64,5 +65,24 @@ describe("toAiJobView", () => {
     expect(view).toMatchObject({ validCount: null, droppedCount: null });
     expect(view).not.toHaveProperty("items");
     expect(toAiJobView(job, { lessonChangedSinceGeneration: false, itemCount: 4 }).validCount).toBe(4);
+  });
+});
+
+describe("aiQuotaExceeded", () => {
+  it("reaches the client with purpose and resetsAt under details (the filter keeps only statusCode/code/message/details)", () => {
+    const resetsAt = new Date("2026-12-08T03:04:05.000Z");
+    expect(toErrorBody(aiQuotaExceeded("TEACHER_PROMPT_ASSIST", resetsAt))).toEqual({
+      statusCode: 429,
+      code: "AI_QUOTA_EXCEEDED",
+      message: "Đã đạt giới hạn sử dụng AI, thử lại sau",
+      details: { purpose: "TEACHER_PROMPT_ASSIST", resetsAt: "2026-12-08T03:04:05.000Z" },
+    });
+  });
+
+  it("keeps the top-level purpose/resetsAt for in-process callers and sends resetsAt null when unknown", () => {
+    const error = aiQuotaExceeded("GENERATE_RESOURCE", null);
+    expect(error.getStatus()).toBe(429);
+    expect(error.getResponse()).toMatchObject({ purpose: "GENERATE_RESOURCE", resetsAt: null, details: { purpose: "GENERATE_RESOURCE", resetsAt: null } });
+    expect(toErrorBody(error).details).toEqual({ purpose: "GENERATE_RESOURCE", resetsAt: null });
   });
 });

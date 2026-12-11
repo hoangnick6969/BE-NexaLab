@@ -17,7 +17,7 @@
  *  10 an amount mismatch between a job (estimatedCredits, chargedCredits) and its RESERVE/SETTLE entries
  */
 export type ReconcileAccount = { id: string; kind: string; ownerId: string | null; balance: number };
-export type ReconcileTransaction = { id: string; kind: string; aiJobId: string | null };
+export type ReconcileTransaction = { id: string; kind: string; aiJobId: string | null; actorId?: string | null; systemKey?: string | null };
 export type ReconcileEntry = { id: string; transactionId: string; accountId: string; amount: number };
 export type ReconcileJob = { id: string; status: string; estimatedCredits: number | null; chargedCredits: number | null; pricingVersionId: string | null };
 export type ReconcileInput = {
@@ -26,6 +26,9 @@ export type ReconcileInput = {
   entries: ReconcileEntry[];
   jobs: ReconcileJob[];
   pricingVersionIds: ReadonlyArray<string>;
+  userIds?: ReadonlyArray<string>;
+  /** F3: when present (the reconcile script always loads them), every payment: grant must match one PAID order and the reverse. */
+  paymentOrders?: ReadonlyArray<{ id: string; status: string; credits: number; creditTransactionId: string | null }>;
 };
 export type Violation = { check: number; code: string; ids: string[]; detail: string };
 export type ReconcileReport = { ok: boolean; violations: Violation[]; counts: { accounts: number; transactions: number; entries: number; jobsWithCredits: number } };
@@ -55,6 +58,30 @@ export function reconcileCredits(input: ReconcileInput): ReconcileReport {
   add(3, "NEGATIVE_TEACHER_BALANCE", input.accounts.filter((a) => TEACHER_KINDS.has(a.kind) && a.balance < 0).map((a) => a.id), "teacher account balance below zero");
   // 9. dangling entries
   add(9, "DANGLING_ENTRY", input.entries.filter((e) => !txById.has(e.transactionId) || !accountById.has(e.accountId)).map((e) => e.id), "entry points to a missing transaction or account");
+  add(11, "INVALID_SYSTEM_POSTING", input.transactions.filter((t) => t.systemKey && (t.kind !== "GRANT" || t.actorId != null)).map((t) => t.id), "system posting must be a GRANT without an actor");
+  const starters = new Map<string, string[]>();
+  for (const tx of input.transactions) if (tx.systemKey?.startsWith("starter:")) {
+    const owners = new Set((entriesByTx.get(tx.id) ?? []).map((entry) => accountById.get(entry.accountId)).filter((a) => a?.kind === "TEACHER_AVAILABLE").map((a) => a!.ownerId));
+    for (const owner of owners) if (owner) (starters.get(owner) ?? starters.set(owner, []).get(owner)!).push(tx.id);
+  }
+  add(12, "DUPLICATE_STARTER", [...starters.values()].filter((ids) => ids.length > 1).flat(), "teacher has more than one starter posting");
+  if (input.userIds) add(13, "MISSING_TEACHER_OWNER", input.accounts.filter((a) => TEACHER_KINDS.has(a.kind) && (!a.ownerId || !input.userIds!.includes(a.ownerId))).map((a) => a.id), "teacher account owner does not exist");
+  const paymentTx = input.transactions.filter((tx) => tx.systemKey?.startsWith("payment:"));
+  if (input.paymentOrders || paymentTx.length > 0) {
+    const orders = input.paymentOrders ?? [];
+    const orderById = new Map(orders.map((order) => [order.id, order]));
+    const linked = new Map<string, string[]>();
+    const broken: string[] = [];
+    for (const tx of paymentTx) {
+      const orderId = tx.systemKey!.split(":").slice(2).join(":");
+      const order = orderById.get(orderId);
+      const granted = (entriesByTx.get(tx.id) ?? []).filter((entry) => accountById.get(entry.accountId)?.kind === "TEACHER_AVAILABLE").reduce((sum, entry) => sum + entry.amount, 0);
+      if (!order || order.status !== "PAID" || order.creditTransactionId !== tx.id || order.credits !== granted) broken.push(tx.id);
+      else (linked.get(order.id) ?? linked.set(order.id, []).get(order.id)!).push(tx.id);
+    }
+    const missing = orders.filter((order) => order.status === "PAID" && (linked.get(order.id)?.length ?? 0) !== 1).map((order) => order.id);
+    add(14, "PAYMENT_POSTING_MISMATCH", [...broken, ...missing], "a payment grant does not match its paid order, or a paid order has no single grant");
+  }
 
   const jobById = new Map(input.jobs.map((j) => [j.id, j]));
   const jobTx = new Map<string, Map<string, ReconcileTransaction[]>>();
