@@ -77,14 +77,17 @@ export function parsePaymentPacks(raw: string | undefined): PaymentPack[] {
 }
 
 /**
- * Fake mode boots only when APP_ENV is development or test (an explicit allow-list).
+ * Fake mode boots only when APP_ENV is development or test (an explicit allow-list); unset PAYMENT_MODE elsewhere is sandbox.
  * A sandbox provider with no keys is omitted from the pack list; the process still boots.
  */
 export function parsePaymentConfig(env: NodeJS.ProcessEnv): PaymentConfig {
-  const modeRaw = env.PAYMENT_MODE?.trim().toLowerCase() || "fake";
-  if (modeRaw !== "fake" && modeRaw !== "sandbox") throw new Error("PAYMENT_MODE must be fake or sandbox");
   const appEnv = env.APP_ENV?.trim() || "";
-  if (modeRaw === "fake" && appEnv !== "development" && appEnv !== "test")
+  const devLike = appEnv === "development" || appEnv === "test";
+  // Unset means fake only where fake may run; elsewhere it means sandbox, which lists no gateway until keys are set,
+  // so a deployment without payment settings still boots.
+  const modeRaw = env.PAYMENT_MODE?.trim().toLowerCase() || (devLike ? "fake" : "sandbox");
+  if (modeRaw !== "fake" && modeRaw !== "sandbox") throw new Error("PAYMENT_MODE must be fake or sandbox");
+  if (modeRaw === "fake" && !devLike)
     throw new Error("PAYMENT_MODE=fake is allowed only when APP_ENV is development or test");
 
   const momoPartner = trimmed(env, "MOMO_PARTNER_CODE");

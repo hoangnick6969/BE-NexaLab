@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parsePaymentConfig, parsePaymentPacks, simulateAllowed } from "./payments";
+import { listedProviders, parsePaymentConfig, parsePaymentPacks, simulateAllowed } from "./payments";
 
 const dev = { APP_ENV: "test", PAYMENT_MODE: "fake" };
 
@@ -8,6 +8,9 @@ describe("payment config", () => {
     expect(() => parsePaymentConfig({ APP_ENV: "production", PAYMENT_MODE: "fake" })).toThrow(/development or test/);
     expect(() => parsePaymentConfig({ APP_ENV: "pilot", PAYMENT_MODE: "fake" })).toThrow(/development or test/);
     expect(() => parsePaymentConfig({ PAYMENT_MODE: "fake" })).toThrow(/development or test/);
+    expect(parsePaymentConfig({}).mode).toBe("sandbox");
+    expect(listedProviders(parsePaymentConfig({ APP_ENV: "production" }))).toEqual([]);
+    expect(parsePaymentConfig({ APP_ENV: "test" }).mode).toBe("fake");
     expect(parsePaymentConfig(dev).mode).toBe("fake");
     expect(parsePaymentConfig(dev).momo).toBeNull();
   });
