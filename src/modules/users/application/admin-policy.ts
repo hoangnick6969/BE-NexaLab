@@ -24,6 +24,7 @@ export const DELETION_BLOCKER_LABELS = {
   assets: "tệp sở hữu",
   auditReferences: "tham chiếu nhật ký kiểm toán",
   creditTransactions: "giao dịch tín dụng",
+  paymentOrders: "đơn nạp tín dụng",
 } as const;
 export type DeletionBlockers = Record<keyof typeof DELETION_BLOCKER_LABELS, number>;
 
@@ -46,6 +47,7 @@ export async function deletionBlockers(db: any, userId: string): Promise<Deletio
     assets,
     auditReferences,
     creditTransactions,
+    paymentOrders,
   ] = await Promise.all([
     db.attempt.count({ where: { studentId: userId } }),
     db.quizAttempt.count({ where: { studentId: userId } }),
@@ -69,6 +71,7 @@ export async function deletionBlockers(db: any, userId: string): Promise<Deletio
       },
     }),
     db.creditTransaction.count({ where: { entries: { some: { account: { ownerId: userId, kind: { in: ["TEACHER_AVAILABLE", "TEACHER_RESERVED"] } } } } } }),
+    db.paymentOrder.count({ where: { teacherId: userId } }),
   ]);
   return {
     attempts,
@@ -87,6 +90,7 @@ export async function deletionBlockers(db: any, userId: string): Promise<Deletio
     assets,
     auditReferences,
     creditTransactions,
+    paymentOrders,
   };
 }
 export const blockingKeys = (blockers: DeletionBlockers) =>

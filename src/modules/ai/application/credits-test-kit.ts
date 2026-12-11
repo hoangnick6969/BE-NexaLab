@@ -47,12 +47,18 @@ const UNIQUE: Record<string, Array<(r: Row) => unknown[] | null>> = {
     (r) => (r.systemKey ? [r.systemKey] : null),
   ],
   pricingVersion: [(r) => [r.purpose, r.version]],
+  paymentOrder: [
+    (r) => [r.teacherId, r.idempotencyKey],
+    (r) => (r.providerOrderId ? [r.provider, r.providerOrderId] : null),
+  ],
+  paymentEvent: [(r) => [r.provider, r.providerEventId]],
 };
 
 const TABLES = [
   "aiJob", "aiJobItem", "aiItemDecision", "auditLog", "idempotencyRecord", "classroom", "classResource", "questionFingerprint",
   "curriculumOutcome", "user", "creditAccount", "creditTransaction", "creditEntry", "pricingVersion",
   "promptThread", "promptMessage", "teacherPrompt", "enrollment",
+  "paymentOrder", "paymentEvent",
 ];
 
 export function makeCreditsStore(options: { serialize?: boolean } = {}) {

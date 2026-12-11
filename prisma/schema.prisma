@@ -134,6 +134,8 @@ model User {
   teacherPrompts              TeacherPrompt[]
   /// TAI-08 (TAI8-T5): private Q&A threads of a teacher (cascade on user deletion).
   promptThreads               PromptThread[]
+  /// F3 teacher credit top-up. Unpaid orders still reference the teacher, so hard delete stays blocked.
+  paymentOrders               PaymentOrder[]
 }
 
 model Session {
@@ -2030,4 +2032,77 @@ model PromptMessage {
   createdAt       DateTime          @default(now())
 
   @@index([threadId, createdAt])
+}
+
+/// F3: which sandbox (or the dev fake gateway) created a top-up order.
+enum PaymentProvider {
+  MOMO
+  PAYPAL
+  FAKE
+}
+
+/// F3: open orders expire; a verified payment of an expired or cancelled order is still granted.
+enum PaymentOrderStatus {
+  PENDING
+  PAID
+  EXPIRED
+  FAILED
+  CANCELLED
+  AMOUNT_MISMATCH
+}
+
+/// F3: one teacher top-up. Revenue is the VND price of PAID rows, never the credit grant.
+model PaymentOrder {
+  id                  String             @id @default(cuid())
+  teacherId           String
+  teacher             User               @relation(fields: [teacherId], references: [id])
+  packId              String
+  credits             Int
+  priceVnd            Int
+  provider            PaymentProvider
+  status              PaymentOrderStatus @default(PENDING)
+  /// "VND" or "USD". PayPal charges the locked USD quote; MoMo and Fake charge VND.
+  currency            String
+  /// VND đồng, or USD cents. Never a float.
+  amountMinor         Int
+  /// PayPal only: VND per 1 USD, locked at creation.
+  rateVndPerUsd       Int?
+  rateSource          String?
+  rateFetchedAt       DateTime?
+  /// MoMo orderId / PayPal order id / fake-<id>. Null until the provider accepts the create call.
+  providerOrderId     String?
+  /// MoMo transId / PayPal capture id.
+  providerTxnId       String?
+  /// MoMo payUrl / PayPal approve link / fake pay page.
+  payUrl              String?
+  expiresAt           DateTime
+  paidAt              DateTime?
+  failureReason       String?
+  creditTransactionId String?            @unique
+  idempotencyKey      String
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+  events              PaymentEvent[]
+
+  @@unique([teacherId, idempotencyKey])
+  @@unique([provider, providerOrderId])
+  @@index([status, paidAt])
+  @@index([teacherId, createdAt])
+}
+
+/// F3: one verified (or rejected) provider notification. The raw payload is not stored, only its SHA-256.
+model PaymentEvent {
+  id              String          @id @default(cuid())
+  provider        PaymentProvider
+  /// Provider event id, or "rejected:" + payload SHA-256 when the signature did not verify.
+  providerEventId String
+  orderId         String?
+  order           PaymentOrder?   @relation(fields: [orderId], references: [id])
+  payloadSha256   String
+  verified        Boolean
+  /// GRANTED | DUPLICATE | MISMATCH | FAILED | UNMATCHED | REJECTED_SIGNATURE | IGNORED | RECEIVED
+  outcome         String
+  receivedAt      DateTime        @default(now())
+
+  @@unique([provider, providerEventId])
 }

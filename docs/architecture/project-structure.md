@@ -60,7 +60,7 @@ src/
    so an unannotated parameter is `undefined` at runtime although `tsc` and Vitest pass.
 
 Other rules kept from the flat layout: imports go downwards (`common`/`db` ← `auth` ← content domains ← `classes` ←
-`progress` ← `learning`/`labs`/`parents` ← `reports`); a controller never imports another controller; only `DbModule`
+`progress` ← `learning`/`labs`/`parents` ← `reports` ← `ai` ← `payments`); a controller never imports another controller; only `DbModule`
 and `CommonModule` are `@Global()`; `Db` and `RequestRateLimiter` stay single instances.
 
 Conventions:

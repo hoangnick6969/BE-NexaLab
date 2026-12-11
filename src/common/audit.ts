@@ -128,6 +128,11 @@ export const AUDIT_FIELDS = new Set([
   // TAI-05 credits. Numbers and the price evidence path only; the free-text reason travels in AuditLog.reason.
   "teacherId",
   "credits",
+  // F3 top-up. Ids and amounts only; the provider payload is never audited.
+  "orderId",
+  "provider",
+  "priceVnd",
+  "packId",
   "balanceAfter",
   "chargedCredits",
   "refundedCredits",
