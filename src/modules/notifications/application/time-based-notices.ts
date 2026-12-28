@@ -22,6 +22,6 @@ export const overdueNotice = (parentId: string, child: { id: string; fullName: s
   type: "ASSIGNMENT_OVERDUE",
   title: `${child.fullName} chưa nộp "${test.title}" đã quá hạn`,
   body: `Lớp ${test.className}`,
-  link: "/progress",
+  link: `/progress?child=${encodeURIComponent(child.id)}`,
   dedupKey: `overdue:${test.assignmentId}:${child.id}:${test.revision}`,
 });

@@ -14,8 +14,17 @@ import { deadlineStates } from "../../classes/application/assignment-test-state"
 import { DEADLINE_CONTENT_TYPES } from "../../classes/application/assignment-written-contract";
 import { notify } from "../../notifications/application/notify";
 import { overdueNotice } from "../../notifications/application/time-based-notices";
-import { parentConsentHash, PARENT_CONSENT_VERSION, parentCode, parentCodeHash } from "../application/parent-codes";
+import {
+  parentConsentHash,
+  PARENT_CONSENT_CLAUSES,
+  PARENT_CONSENT_NOTE,
+  PARENT_CONSENT_TITLE,
+  PARENT_CONSENT_VERSION,
+  parentCode,
+  parentCodeHash,
+} from "../application/parent-codes";
 import { summarizeHelpSeeking } from "../application/help-seeking";
+import { summarizeLabUnderstanding, summarizeTeacherSupport, type TeacherClassRaw } from "../application/parent-insights";
 import { approvePendingLinks, confirmEmailVerification, issueEmailVerification, linkPrerequisites } from "../application/parent-links";
 
 const MINUTE = 60 * 1000;
@@ -57,7 +66,14 @@ export class ParentsController {
     return confirmEmailVerification(this.db, b.token);
   }
   @Roles("PARENT") @Get("auth/consents/parent-child-progress") parentConsentTerms() {
-    return { purpose: "PARENT_CHILD_PROGRESS", version: PARENT_CONSENT_VERSION, contentHash: parentConsentHash() };
+    return {
+      purpose: "PARENT_CHILD_PROGRESS",
+      version: PARENT_CONSENT_VERSION,
+      contentHash: parentConsentHash(),
+      title: PARENT_CONSENT_TITLE,
+      note: PARENT_CONSENT_NOTE,
+      clauses: [...PARENT_CONSENT_CLAUSES],
+    };
   }
   @Roles("PARENT") @Post("auth/consents") async acceptParentConsent(@Req() req: any, @Body() body: unknown) {
     const b = z.object({ purpose: z.literal("PARENT_CHILD_PROGRESS"), version: z.string().min(1), contentHash: z.string().min(1) }).parse(body);
@@ -66,6 +82,21 @@ export class ParentsController {
     return this.db.$transaction(async (tx) => {
       const consent = await tx.parentConsent.create({ data: { userId: req.user.sub, purpose: b.purpose, version: b.version, contentHash: b.contentHash, actorId: req.user.sub } });
       return { ...consent, approvedLinks: await approvePendingLinks(tx, req.user.sub) };
+    });
+  }
+  /** Withdraws current PARENT_CHILD_PROGRESS consent and pauses approved links immediately without deleting learning evidence. */
+  @Roles("PARENT") @Post("auth/consents/withdraw") async withdrawParentConsent(@Req() req: any) {
+    return this.db.$transaction(async (tx) => {
+      const now = new Date();
+      const consentResult = await tx.parentConsent.updateMany({
+        where: { userId: req.user.sub, purpose: "PARENT_CHILD_PROGRESS", withdrawnAt: null },
+        data: { withdrawnAt: now },
+      });
+      const linkResult = await tx.parentLink.updateMany({
+        where: { parentId: req.user.sub, status: "approved", revokedAt: null },
+        data: { status: "pending" },
+      });
+      return { withdrawn: true, withdrawnConsents: consentResult.count, pausedLinks: linkResult.count };
     });
   }
   @Roles("PARENT") @Post("children/link") async link(
@@ -127,21 +158,225 @@ export class ParentsController {
   }
   @Roles("PARENT") @Get("children/:studentId/progress") async parentProgress(@Req() req: any, @Param("studentId") studentId: string) {
     await this.access.readableStudent(studentId, req);
-    const [progress, quizAttempts, practicalAttempts] = await Promise.all([
-      this.db.progress.findMany({ where: { studentId }, select: { contentId: true, score: true, status: true, attemptsCount: true, updatedAt: true } }),
+    const [progressRows, quizAttempts, practicalAttempts] = await Promise.all([
+      this.db.progress.findMany({ where: { studentId }, select: { contentId: true, score: true, status: true, attemptsCount: true, lastHintLevel: true, updatedAt: true } }),
       this.db.quizAttempt.findMany({ where: { studentId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, lessonId: true, stepId: true, score: true, passed: true, createdAt: true } }),
-      this.db.attempt.findMany({ where: { studentId, OR: [{ labRunId: null }, { labRun: { context: { notIn: ["CLASS_PRACTICE", "EXAM"] } } }] }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { id: true, challengeId: true, lessonStepId: true, verdict: true, durationMs: true, createdAt: true } }),
+      this.db.attempt.findMany({
+        where: { studentId, OR: [{ labRunId: null }, { labRun: { context: { notIn: ["CLASS_PRACTICE", "EXAM"] } } }] },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        select: {
+          id: true,
+          challengeId: true,
+          lessonStepId: true,
+          verdict: true,
+          durationMs: true,
+          createdAt: true,
+          challenge: { select: { labId: true, objective: true, lab: { select: { title: true } } } },
+        },
+      }),
     ]);
-    return { progress, summary: { quizAttempts: quizAttempts.length, practicalAttempts: practicalAttempts.length, passedPracticals: practicalAttempts.filter((a) => a.verdict === "passed").length, lastActivityAt: [quizAttempts[0]?.createdAt, practicalAttempts[0]?.createdAt].filter(Boolean).sort().at(-1) ?? null } };
+    const labIds = [...new Set(progressRows.map((p) => p.contentId))];
+    const labs = labIds.length ? await this.db.lab.findMany({ where: { id: { in: labIds } }, select: { id: true, title: true } }) : [];
+    const labTitles = new Map(labs.map((lab) => [lab.id, lab.title]));
+    const progress = progressRows.map((p) => ({ ...p, labTitle: labTitles.get(p.contentId) ?? null }));
+    const attempts = practicalAttempts.slice(0, 30).map((a) => ({
+      id: a.id,
+      challengeId: a.challengeId,
+      challengeTitle: a.challenge?.objective ?? a.challengeId,
+      labId: a.challenge?.labId ?? null,
+      labTitle: a.challenge?.lab?.title ?? null,
+      lessonStepId: a.lessonStepId,
+      verdict: a.verdict,
+      durationMs: a.durationMs,
+      createdAt: a.createdAt,
+    }));
+    return {
+      progress,
+      attempts,
+      summary: {
+        quizAttempts: quizAttempts.length,
+        practicalAttempts: practicalAttempts.length,
+        passedPracticals: practicalAttempts.filter((a) => a.verdict === "passed").length,
+        lastActivityAt: [quizAttempts[0]?.createdAt, practicalAttempts[0]?.createdAt].filter(Boolean).sort().at(-1) ?? null,
+      },
+    };
   }
   @Roles("PARENT") @Get("children/:studentId/activity") async parentActivity(@Req() req: any, @Param("studentId") studentId: string, @Query() query: unknown) {
     await this.access.readableStudent(studentId, req);
     const q = z.object({ limit: z.coerce.number().int().min(1).max(50).default(20) }).parse(query);
     const [quiz, practical] = await Promise.all([
       this.db.quizAttempt.findMany({ where: { studentId }, orderBy: { createdAt: "desc" }, take: q.limit, select: { id: true, lessonId: true, stepId: true, score: true, passed: true, createdAt: true } }),
-      this.db.attempt.findMany({ where: { studentId, OR: [{ labRunId: null }, { labRun: { context: { notIn: ["CLASS_PRACTICE", "EXAM"] } } }] }, orderBy: { createdAt: "desc" }, take: q.limit, select: { id: true, challengeId: true, lessonStepId: true, verdict: true, durationMs: true, createdAt: true } }),
+      this.db.attempt.findMany({
+        where: { studentId, OR: [{ labRunId: null }, { labRun: { context: { notIn: ["CLASS_PRACTICE", "EXAM"] } } }] },
+        orderBy: { createdAt: "desc" },
+        take: q.limit,
+        select: {
+          id: true,
+          challengeId: true,
+          lessonStepId: true,
+          verdict: true,
+          durationMs: true,
+          createdAt: true,
+          challenge: { select: { labId: true, objective: true, lab: { select: { title: true } } } },
+        },
+      }),
     ]);
-    return [...quiz.map((a) => ({ kind: "QUIZ", ...a })), ...practical.map((a) => ({ kind: "PRACTICAL", ...a }))].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, q.limit);
+    const lessonIds = [...new Set(quiz.map((a) => a.lessonId).filter(Boolean))];
+    const lessons = lessonIds.length ? await this.db.lesson.findMany({ where: { id: { in: lessonIds } }, select: { id: true, title: true } }) : [];
+    const lessonTitles = new Map(lessons.map((l) => [l.id, l.title]));
+    return [
+      ...quiz.map((a) => ({ kind: "QUIZ", ...a, lessonTitle: lessonTitles.get(a.lessonId) ?? null })),
+      ...practical.map((a) => ({
+        kind: "PRACTICAL",
+        id: a.id,
+        challengeId: a.challengeId,
+        challengeTitle: a.challenge?.objective ?? a.challengeId,
+        labId: a.challenge?.labId ?? null,
+        labTitle: a.challenge?.lab?.title ?? null,
+        lessonStepId: a.lessonStepId,
+        verdict: a.verdict,
+        durationMs: a.durationMs,
+        createdAt: a.createdAt,
+      })),
+    ].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, q.limit);
+  }
+  /**
+   * Read-only parent insight summary built solely from existing tables:
+   * 1) child's lab understanding & progress trends (no answers, hint content, or raw lab state);
+   * 2) objective teacher support signals per enrolled class (no teacher-only notes or subjective scoring).
+   */
+  @Roles("PARENT") @Get("children/:studentId/companion-summary") async companionSummary(@Req() req: any, @Param("studentId") studentId: string) {
+    await this.access.readableStudent(studentId, req);
+    const [progressRows, attemptRows, hintRows, quizRows, enrollments] = await Promise.all([
+      this.db.progress.findMany({
+        where: { studentId },
+        select: { contentId: true, status: true, score: true, attemptsCount: true, lastHintLevel: true, updatedAt: true },
+      }),
+      this.db.attempt.findMany({
+        where: { studentId, OR: [{ labRunId: null }, { labRun: { context: { notIn: ["CLASS_PRACTICE", "EXAM"] } } }] },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        select: { id: true, challengeId: true, verdict: true, durationMs: true, createdAt: true, challenge: { select: { labId: true } } },
+      }),
+      this.db.hintLog.findMany({
+        where: { OR: [{ attempt: { studentId } }, { attemptId: null, labRun: { studentId } }] },
+        select: { level: true, createdAt: true, attempt: { select: { challenge: { select: { labId: true } } } }, labRun: { select: { labId: true } } },
+      }),
+      this.db.quizAttempt.findMany({
+        where: { studentId },
+        select: { createdAt: true, passed: true },
+      }),
+      this.db.enrollment.findMany({
+        where: { studentId, status: "approved", classroom: { status: "ACTIVE" } },
+        select: {
+          classId: true,
+          classroom: { select: { id: true, name: true, grade: true, teacher: { select: { fullName: true } } } },
+        },
+      }),
+    ]);
+
+    const hints = hintRows.map((row) => ({
+      level: row.level,
+      createdAt: row.createdAt,
+      labId: row.attempt?.challenge.labId ?? row.labRun?.labId ?? null,
+    }));
+    const labIds = [...new Set([
+      ...progressRows.map((p) => p.contentId),
+      ...attemptRows.map((a) => a.challenge.labId),
+      ...hints.map((h) => h.labId).filter((id): id is string => Boolean(id)),
+    ])];
+    const labs = labIds.length ? await this.db.lab.findMany({ where: { id: { in: labIds } }, select: { id: true, title: true } }) : [];
+    const labTitles = new Map(labs.map((lab) => [lab.id, lab.title]));
+
+    const understanding = summarizeLabUnderstanding(
+      progressRows,
+      attemptRows.map((a) => ({ id: a.id, challengeId: a.challengeId, labId: a.challenge.labId, verdict: a.verdict, durationMs: a.durationMs, createdAt: a.createdAt })),
+      hints,
+      quizRows,
+      labTitles,
+    );
+
+    const classIds = enrollments.map((e) => e.classId);
+    const teacherClasses: TeacherClassRaw[] = [];
+    if (classIds.length) {
+      const [resources, assignments, linkCodes, submissions, exploreSubs, additionalResponses, insightAcks, gateOverrides, deadlineRevs] = await Promise.all([
+        this.db.classResource.findMany({ where: { classId: { in: classIds }, status: "PUBLISHED" }, select: { classId: true, publishedAt: true, createdAt: true } }),
+        this.db.assignment.findMany({ where: { ...applicableAssignmentWhere(studentId), classId: { in: classIds } }, select: { id: true, classId: true, createdAt: true } }),
+        this.db.parentLinkCode.findMany({ where: { studentId, classId: { in: classIds } }, select: { classId: true, guardianVerifiedAt: true } }),
+        this.db.assignmentSubmission.findMany({
+          where: { studentId, assignment: { classId: { in: classIds } } },
+          select: {
+            submittedAt: true,
+            assignment: { select: { classId: true } },
+            gradeDecisions: { orderBy: { createdAt: "desc" }, take: 1, select: { createdAt: true } },
+          },
+        }),
+        this.db.classExploreSubmission.findMany({
+          where: { studentId, status: "REVIEWED", reviewedAt: { not: null }, assignment: { classId: { in: classIds } } },
+          select: { submittedAt: true, reviewedAt: true, assignment: { select: { classId: true } } },
+        }),
+        this.db.classLabAdditionalResponse.findMany({
+          where: { studentId, gradedAt: { not: null }, resource: { classId: { in: classIds } } },
+          select: { submittedAt: true, gradedAt: true, resource: { select: { classId: true } } },
+        }),
+        // Note: `note` column is strictly teacher-only and never selected.
+        this.db.insightAcknowledgement.findMany({ where: { studentId, classId: { in: classIds } }, select: { classId: true, createdAt: true } }),
+        // Note: `reason` column is never returned to parents.
+        this.db.teacherGateOverride.findMany({ where: { studentId, revokedAt: null }, select: { assignmentId: true, createdAt: true } }),
+        // Note: `note` column is never returned to parents.
+        this.db.assignmentDeadlineRevision.findMany({ where: { revision: { gt: 1 }, assignment: { classId: { in: classIds } } }, select: { createdAt: true, assignment: { select: { classId: true } } } }),
+      ]);
+
+      const assignmentClass = new Map(assignments.map((a) => [a.id, a.classId]));
+      for (const e of enrollments) {
+        const cid = e.classId;
+        const cResources = resources.filter((r) => r.classId === cid);
+        const cAssignments = assignments.filter((a) => a.classId === cid);
+        const cWritten = submissions
+          .filter((s) => s.assignment.classId === cid && s.gradeDecisions.length > 0)
+          .map((s) => ({ submittedAt: s.submittedAt, decidedAt: s.gradeDecisions[0].createdAt }));
+        const cExplore = exploreSubs
+          .filter((s) => s.assignment.classId === cid && s.reviewedAt)
+          .map((s) => ({ submittedAt: s.submittedAt, reviewedAt: s.reviewedAt! }));
+        const cLabAdditional = additionalResponses
+          .filter((s) => s.resource.classId === cid && s.gradedAt)
+          .map((s) => ({ submittedAt: s.submittedAt, gradedAt: s.gradedAt! }));
+        const cAcks = insightAcks.filter((a) => a.classId === cid);
+        const cOverrides = gateOverrides.filter((o) => assignmentClass.get(o.assignmentId) === cid);
+        const cRevs = deadlineRevs.filter((r) => r.assignment.classId === cid);
+        const cCodes = linkCodes.filter((c) => c.classId === cid);
+
+        const activityDates: Date[] = [
+          ...cResources.map((r) => r.publishedAt ?? r.createdAt),
+          ...cAssignments.map((a) => a.createdAt),
+          ...cWritten.map((w) => w.decidedAt),
+          ...cExplore.map((x) => x.reviewedAt),
+          ...cLabAdditional.map((l) => l.gradedAt),
+          ...cAcks.map((a) => a.createdAt),
+          ...cOverrides.map((o) => o.createdAt),
+          ...cRevs.map((r) => r.createdAt),
+          ...cCodes.map((c) => c.guardianVerifiedAt),
+        ];
+
+        teacherClasses.push({
+          classId: cid,
+          className: e.classroom.name,
+          grade: e.classroom.grade,
+          teacherName: e.classroom.teacher.fullName,
+          publishedResources: cResources.length,
+          assignedTasks: cAssignments.length,
+          guardianVerified: cCodes.length > 0,
+          writtenGrades: cWritten,
+          exploreReviews: cExplore,
+          labAdditionalGrades: cLabAdditional,
+          insightsAcknowledged: cAcks.length,
+          gateOverridesActive: cOverrides.length,
+          deadlineExtensions: cRevs.length,
+          activityDates,
+        });
+      }
+    }
+
+    return { understanding, teacherSupport: summarizeTeacherSupport(teacherClasses) };
   }
   /** SAI-05 (BR-11): how often the child asked for hints, by level per Lab. Counts only, no content. */
   @Roles("PARENT") @Get("children/:studentId/help-seeking") async helpSeeking(@Req() req: any, @Param("studentId") studentId: string) {
